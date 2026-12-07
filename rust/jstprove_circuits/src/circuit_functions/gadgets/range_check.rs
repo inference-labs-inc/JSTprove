@@ -151,7 +151,7 @@ pub fn range_check_pow2_unsigned<C: Config, Builder: RootAPI<C>>(
 /// increases table size.
 ///
 /// A width of 12 yields a 4096-row table and reduces queries per
-/// rescaled element from 9 (at chunk=10) to 8 for BN254 circuits
+/// rescaled element from 11 (at chunk=10) to 10 for BN254 circuits
 /// (kappa=18, s=63). The 2^12 row count aligns well with GKR
 /// power-of-two layer quantization, producing smaller compiled
 /// circuits than both the 10-bit and 11-bit alternatives.
@@ -308,7 +308,8 @@ mod tests {
         quotient_bits: usize,
         chunk_bits: usize,
     ) -> usize {
-        remainder_bits.div_ceil(chunk_bits) + quotient_bits.div_ceil(chunk_bits)
+        LogUpRangeProofTable::query_count(remainder_bits, chunk_bits)
+            + LogUpRangeProofTable::query_count(quotient_bits, chunk_bits)
     }
 
     #[test]
@@ -327,9 +328,9 @@ mod tests {
 
     #[test]
     fn queries_per_element_bn254_typical() {
-        assert_eq!(queries_per_element(18, 64, 10), 9);
-        assert_eq!(queries_per_element(18, 64, 12), 8);
-        assert_eq!(queries_per_element(18, 64, 14), 7);
+        assert_eq!(queries_per_element(18, 64, 10), 11);
+        assert_eq!(queries_per_element(18, 64, 12), 10);
+        assert_eq!(queries_per_element(18, 64, 14), 9);
     }
 
     #[test]

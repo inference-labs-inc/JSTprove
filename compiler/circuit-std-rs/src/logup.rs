@@ -368,46 +368,30 @@ impl LogUpRangeProofTable {
             self.rangeproof_onechunk(builder, a, n);
             return;
         }
-        //add a shift value
-        let mut n = n;
-        let mut new_a = a;
-        let rem = n % self.rangeproof_bits;
-        if rem != 0 {
-            let shift = self.rangeproof_bits - rem;
-            let constant = (1 << shift) - 1;
-
-            let mut mul_factor: u128 = 1;
-            mul_factor <<= n;
-            let mul_factor_u256 = U256::new(mul_factor);
-            let mul_factor_var = CircuitField::<C>::from_u256(mul_factor_u256);
-            let mul_factor = builder.constant(mul_factor_var);
-            let a_shift = builder.mul(constant, mul_factor);
-            new_a = builder.add(a, a_shift);
-            n += shift;
-        }
-        let hint_input = vec![
-            builder.constant(n as u32),
-            builder.constant(self.rangeproof_bits as u32),
-            new_a,
-        ];
-        let witnesses = builder.new_hint(
-            "myhint.rangeproofhint",
-            &hint_input,
-            n / self.rangeproof_bits,
+        assert!(
+            U256::ONE << (n as u32) <= CircuitField::<C>::MODULUS,
+            "rangeproof: 2^{n} exceeds the field modulus"
         );
+        let num_chunks = n.div_ceil(self.rangeproof_bits);
+        let hint_input = vec![
+            builder.constant((num_chunks * self.rangeproof_bits) as u32),
+            builder.constant(self.rangeproof_bits as u32),
+            a,
+        ];
+        let witnesses = builder.new_hint("myhint.rangeproofhint", &hint_input, num_chunks);
         let mut sum = witnesses[0];
         for (i, witness) in witnesses.iter().enumerate().skip(1) {
-            let constant = 1u128 << (self.rangeproof_bits * i);
-            let constant_u256 = U256::new(constant);
-            let constant_u256_var = CircuitField::<C>::from_u256(constant_u256);
-            let constant = builder.constant(constant_u256_var);
+            let constant = U256::ONE << ((self.rangeproof_bits * i) as u32);
+            let constant = builder.constant(CircuitField::<C>::from_u256(constant));
             let mul = builder.mul(witness, constant);
             sum = builder.add(sum, mul);
         }
-        builder.assert_is_equal(sum, new_a);
-        for witness in witnesses.iter().take(n / self.rangeproof_bits) {
+        builder.assert_is_equal(sum, a);
+        for witness in &witnesses {
             self.query_range(*witness);
         }
+        let top_bits = n - (num_chunks - 1) * self.rangeproof_bits;
+        self.bound_top_chunk(builder, witnesses[num_chunks - 1], top_bits);
     }
 
     pub fn rangeproof_onechunk<C: Config, B: RootAPI<C>>(
@@ -416,25 +400,38 @@ impl LogUpRangeProofTable {
         a: Variable,
         n: usize,
     ) {
-        //n must be less than self.rangeproof_bits, not need the hint
         if n > self.rangeproof_bits {
             panic!("n must be less than self.rangeproof_bits");
         }
-        //add a shift value
-        let mut new_a = a;
-        if n % self.rangeproof_bits != 0 {
-            let rem = n % self.rangeproof_bits;
-            let shift = self.rangeproof_bits - rem;
-            let constant = (1 << shift) - 1;
-            let mut mul_factor: u128 = 1;
-            mul_factor <<= n;
-            let mul_factor_u256 = U256::new(mul_factor);
-            let mul_factor_var = CircuitField::<C>::from_u256(mul_factor_u256);
-            let mul_factor = builder.constant(mul_factor_var);
-            let a_shift = builder.mul(constant, mul_factor);
-            new_a = builder.add(a, a_shift);
+        self.query_range(a);
+        self.bound_top_chunk(builder, a, n);
+    }
+
+    fn bound_top_chunk<C: Config, B: RootAPI<C>>(
+        &mut self,
+        builder: &mut B,
+        chunk: Variable,
+        bits: usize,
+    ) {
+        if bits == self.rangeproof_bits {
+            return;
         }
-        self.query_range(new_a);
+        let shift = self.rangeproof_bits - bits;
+        assert!(
+            U256::ONE << ((self.rangeproof_bits + shift) as u32) <= CircuitField::<C>::MODULUS,
+            "rangeproof: shifted chunk exceeds the field modulus"
+        );
+        let factor = builder.constant(CircuitField::<C>::from_u256(U256::ONE << (shift as u32)));
+        let shifted = builder.mul(chunk, factor);
+        self.query_range(shifted);
+    }
+
+    pub const fn query_count(n: usize, chunk_bits: usize) -> usize {
+        if n <= chunk_bits {
+            1 + (n != chunk_bits) as usize
+        } else {
+            n.div_ceil(chunk_bits) + (n % chunk_bits != 0) as usize
+        }
     }
 
     pub fn query_range(&mut self, key: Variable) {
