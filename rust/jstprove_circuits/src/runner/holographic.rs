@@ -1,5 +1,7 @@
 use std::io::Cursor;
 
+use arith::Field;
+
 use expander_compiler::expander_circuit;
 use expander_compiler::frontend::{ChallengeField, CircuitField, Config};
 use expander_compiler::gkr_engine::{
@@ -8,8 +10,9 @@ use expander_compiler::gkr_engine::{
 use expander_compiler::serdes::ExpSerde;
 use gkr::holographic::combined_proof::{CombinedHolographicProof, PerLayerWiringClaims};
 use gkr::holographic::setup::HolographicVerifyingKey;
+use gkr::verifier::holographic_common::{LayerShape, WiringEvals};
 use gkr::verifier::holographic_gkr::{HolographicLayerInput, holographic_gkr_verify};
-use gkr_engine::PolynomialCommitmentType;
+use gkr_engine::{ExpanderDualVarChallenge, ExpanderSingleVarChallenge, PolynomialCommitmentType};
 use poly_commit::expander_pcs_init_testing_only;
 
 use crate::runner::errors::RunError;
@@ -161,8 +164,6 @@ where
         + std::ops::Add<CircuitField<C>, Output = ChallengeField<C>>
         + std::ops::Mul<CircuitField<C>, Output = ChallengeField<C>>,
 {
-    use gkr::verifier::holographic_common::{LayerShape, WiringEvals};
-
     let vk_data = auto_decompress_bytes(vk_bytes)?;
     let mut vk_cursor = Cursor::new(&*vk_data);
     let vk = HolographicVerifyingKey::deserialize_from(&mut vk_cursor)
@@ -184,6 +185,9 @@ where
             "combined holographic proof: {} trailing bytes",
             proof_data.len() as u64 - proof_cursor.position()
         )));
+    }
+    if !combined.claimed_v.is_zero() {
+        return Ok(false);
     }
 
     let proving_time_mpi_size = 1usize;
@@ -350,9 +354,6 @@ where
         + std::ops::Add<CircuitField<C>, Output = ChallengeField<C>>
         + std::ops::Mul<CircuitField<C>, Output = ChallengeField<C>>,
 {
-    use arith::Field;
-    use gkr_engine::{ExpanderDualVarChallenge, ExpanderSingleVarChallenge};
-
     let mut transcript = <C as GKREngine>::TranscriptConfig::new();
     let mut cursor = Cursor::new(&combined.gkr_proof.bytes);
 

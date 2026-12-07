@@ -283,3 +283,108 @@ fn rangeproof_zkcuda_test_fail() {
     );
     assert!(P::verify(&verifier_setup, &computation_graph, &proof));
 }
+
+fn range_bound_circuit<Builder: RootAPI<GoldilocksConfig>>(
+    builder: &mut Builder,
+    a: Variable,
+    n: usize,
+) {
+    let mut table = LogUpRangeProofTable::new(12);
+    table.initial(builder);
+    table.rangeproof(builder, a, n);
+    table.final_check(builder);
+}
+
+macro_rules! range_bound_case {
+    ($name:ident, $n:expr) => {
+        declare_circuit!($name { a: Variable });
+        impl Define<GoldilocksConfig> for $name<Variable> {
+            fn define<Builder: RootAPI<GoldilocksConfig>>(&self, builder: &mut Builder) {
+                range_bound_circuit(builder, self.a, $n);
+            }
+        }
+    };
+}
+
+range_bound_case!(RangeBound3, 3);
+range_bound_case!(RangeBound12, 12);
+range_bound_case!(RangeBound14, 14);
+range_bound_case!(RangeBound22, 22);
+range_bound_case!(RangeBound24, 24);
+
+fn goldilocks_signed(v: i64) -> Goldilocks {
+    if v >= 0 {
+        Goldilocks::from(v as u32)
+    } else {
+        Goldilocks::zero() - Goldilocks::from(v.unsigned_abs() as u32)
+    }
+}
+
+fn range_bound_accepts<Cir, Asg>(circuit: Cir, assignment: Asg) -> bool
+where
+    Cir: Define<GoldilocksConfig> + internal::DumpLoadTwoVariables<Variable> + Clone,
+    Asg: internal::DumpLoadTwoVariables<Goldilocks>,
+{
+    let mut hint_registry = HintRegistry::<Goldilocks>::new();
+    hint_registry.register("myhint.querycounthint", query_count_hint);
+    hint_registry.register("myhint.rangeproofhint", rangeproof_hint);
+    let compile_result = compile(&circuit, CompileOptions::default()).unwrap();
+    match compile_result
+        .witness_solver
+        .solve_witness_with_hints(&assignment, &mut hint_registry)
+    {
+        Ok(witness) => compile_result
+            .layered_circuit
+            .run(&witness)
+            .into_iter()
+            .all(|ok| ok),
+        Err(_) => false,
+    }
+}
+
+macro_rules! range_bound_test {
+    ($test:ident, $cir:ident, $n:expr) => {
+        #[test]
+        fn $test() {
+            let hi = (1i64 << $n) - 1;
+            for v in [0, 1, hi] {
+                assert!(
+                    range_bound_accepts(
+                        $cir::<Variable>::default(),
+                        $cir::<Goldilocks> {
+                            a: goldilocks_signed(v)
+                        }
+                    ),
+                    "n={} rejected in-range value {v}",
+                    $n
+                );
+            }
+            for v in [hi + 1, -1, -(1i64 << $n), -(1i64 << 24)] {
+                assert!(
+                    !range_bound_accepts(
+                        $cir::<Variable>::default(),
+                        $cir::<Goldilocks> {
+                            a: goldilocks_signed(v)
+                        }
+                    ),
+                    "n={} accepted out-of-range value {v}",
+                    $n
+                );
+            }
+        }
+    };
+}
+
+range_bound_test!(rangeproof_bounds_3_bits, RangeBound3, 3);
+range_bound_test!(rangeproof_bounds_12_bits, RangeBound12, 12);
+range_bound_test!(rangeproof_bounds_14_bits, RangeBound14, 14);
+range_bound_test!(rangeproof_bounds_22_bits, RangeBound22, 22);
+range_bound_test!(rangeproof_bounds_24_bits, RangeBound24, 24);
+
+#[test]
+fn rangeproof_query_count_matches_gadget() {
+    assert_eq!(LogUpRangeProofTable::query_count(3, 12), 2);
+    assert_eq!(LogUpRangeProofTable::query_count(12, 12), 1);
+    assert_eq!(LogUpRangeProofTable::query_count(14, 12), 3);
+    assert_eq!(LogUpRangeProofTable::query_count(24, 12), 2);
+}
