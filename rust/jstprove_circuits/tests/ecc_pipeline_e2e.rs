@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use expander_compiler::circuit::layered::witness::{Witness, WitnessValues};
+use expander_compiler::frontend::{BN254Config, CircuitField};
+use expander_compiler::serdes::ExpSerde;
 use jstprove_circuits::expander_metadata;
 use jstprove_circuits::io::io_reader::onnx_context::OnnxContext;
 use jstprove_circuits::onnx::{
@@ -360,4 +363,51 @@ fn goldilocks_whir_pipeline_lenet_prove_verify() {
 
     let proof = prove_goldilocks_whir(&bundle.circuit, &wb.witness, false).unwrap();
     assert!(verify_goldilocks_whir(&bundle.circuit, &wb.witness, &proof).unwrap());
+}
+
+fn overwrite_private_values(witness_bytes: &[u8]) -> Vec<u8> {
+    let mut witness = Witness::<BN254Config>::deserialize_from(witness_bytes).unwrap();
+    let private = witness.num_inputs_per_witness;
+    let block = private + witness.num_public_inputs_per_witness;
+    let WitnessValues::Scalar(values) = &mut witness.values else {
+        panic!("expected scalar witness values");
+    };
+    for chunk in values.chunks_mut(block) {
+        chunk[..private].fill(CircuitField::<BN254Config>::one());
+    }
+    let mut bytes = Vec::new();
+    witness.serialize_into(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn verifier_rejects_proof_of_unsatisfied_witness() {
+    let params = setup_onnx_context();
+    let activations = dummy_activations(&params);
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let circuit_path = tmp.path().join("circuit_unsat.msgpack");
+    let circuit_path_str = circuit_path.to_str().unwrap();
+
+    compile_bn254(circuit_path_str, false, Some(params.clone())).unwrap();
+    let bundle = read_circuit_msgpack(circuit_path_str).unwrap();
+
+    let wb = witness_bn254_from_f64(
+        &bundle.circuit,
+        &bundle.witness_solver,
+        &params,
+        &activations,
+        &[],
+        false,
+    )
+    .unwrap();
+
+    let altered = overwrite_private_values(&wb.witness);
+    assert_ne!(altered, wb.witness);
+
+    let proof = prove_bn254(&bundle.circuit, &altered, false).unwrap();
+    assert!(!matches!(
+        verify_bn254(&bundle.circuit, &altered, &proof),
+        Ok(true)
+    ));
 }
