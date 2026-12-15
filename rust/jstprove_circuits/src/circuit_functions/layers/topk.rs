@@ -26,7 +26,7 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 
 use crate::circuit_functions::{
     CircuitError,
-    gadgets::LogupRangeCheckContext,
+    gadgets::{LogupRangeCheckContext, range_check::pow2_u256},
     hints::topk::TOPK_HINT_KEY,
     layers::{LayerError, LayerKind, layer_ops::LayerOp},
     utils::onnx_model::get_w_or_b,
@@ -392,9 +392,14 @@ impl TopKLayer {
         let idx_bits = (usize::BITS - axis_dim.saturating_sub(1).leading_zeros()) as usize;
         let idx_bits = idx_bits.max(1);
         let key_bits = self.n_bits + 1 + idx_bits;
-        let idx_radix = api.constant(CircuitField::<C>::from_u256(
-            ethnum::U256::ONE << (idx_bits as u32),
-        ));
+        if pow2_u256(key_bits + 1)? > CircuitField::<C>::MODULUS {
+            return Err(LayerError::Other {
+                layer: LayerKind::TopK,
+                msg: format!("ordering key of {key_bits} bits does not fit the field"),
+            }
+            .into());
+        }
+        let idx_radix = api.constant(CircuitField::<C>::from_u256(pow2_u256(idx_bits)?));
         let one = api.constant(1u32);
 
         let lane_key = |api: &mut Builder, value: Variable, index: Variable| {
@@ -408,6 +413,14 @@ impl TopKLayer {
                 let lane: Vec<Variable> = (0..axis_dim)
                     .map(|a| data_flat[(o * axis_dim + a) * inner + inr])
                     .collect();
+                for &elem in &lane {
+                    logup_ctx
+                        .range_check_signed::<C, Builder>(api, elem, self.n_bits)
+                        .map_err(|e| LayerError::Other {
+                            layer: LayerKind::TopK,
+                            msg: format!("top-K input range check failed: {e}"),
+                        })?;
+                }
                 let mut hint_inputs = Vec::with_capacity(axis_dim + 1);
                 hint_inputs.extend_from_slice(&lane);
                 hint_inputs.push(scale_var);

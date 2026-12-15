@@ -229,8 +229,9 @@ pub fn div_pos_integer_constant<C: Config, Builder: RootAPI<C>>(
 
 /// # Errors
 ///
-/// Returns [`CircuitError`] if `divisor_val` is zero or exceeds `u32`, if
-/// `quotient_bits` is zero, if the quotient range does not fit the field, or if a `LogUp` range check fails to register.
+/// Returns [`CircuitError`] if `divisor_val` is zero, if it exceeds `u32` and
+/// is not a power of two, if `quotient_bits` is zero, if the quotient range
+/// does not fit the field, or if a `LogUp` range check fails to register.
 pub fn div_signed_by_constant<C: Config, Builder: RootAPI<C>>(
     api: &mut Builder,
     logup_ctx: &mut LogupRangeCheckContext,
@@ -243,15 +244,10 @@ pub fn div_signed_by_constant<C: Config, Builder: RootAPI<C>>(
             "div_signed_by_constant: quotient_bits must be positive".into(),
         ));
     }
-    let divisor_u32 = u32::try_from(divisor_val).map_err(|_| {
-        CircuitError::Other(format!(
-            "div_signed_by_constant: divisor {divisor_val} exceeds u32"
-        ))
-    })?;
-    if divisor_u32 == 0 {
+    if divisor_val == 0 {
         return Err(RescaleError::InvalidDivisor { divisor_val: 0 }.into());
     }
-    if divisor_u32 == 1 {
+    if divisor_val == 1 {
         logup_ctx.range_check_signed::<C, Builder>(api, dividend, quotient_bits)?;
         return Ok(dividend);
     }
@@ -270,6 +266,23 @@ pub fn div_signed_by_constant<C: Config, Builder: RootAPI<C>>(
     let shift = api.constant(CircuitField::<C>::from_u256(shift_u256));
     let divisor = api.constant(CircuitField::<C>::from_u256(divisor_u256));
     let divisor_by_shift = api.constant(CircuitField::<C>::from_u256(shift_u256 * divisor_u256));
+    if divisor_val.is_power_of_two() {
+        return Ok(div_pos_integer_pow2_constant::<C, Builder>(
+            api,
+            logup_ctx,
+            dividend,
+            divisor,
+            divisor_by_shift,
+            divisor_val.trailing_zeros() as usize,
+            shift_exponent,
+            shift,
+        )?);
+    }
+    let divisor_u32 = u32::try_from(divisor_val).map_err(|_| {
+        CircuitError::Other(format!(
+            "div_signed_by_constant: divisor {divisor_val} exceeds u32 and is not a power of two"
+        ))
+    })?;
     Ok(div_pos_integer_constant::<C, Builder>(
         api,
         logup_ctx,

@@ -102,6 +102,10 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GlobalAveragePoolLa
                     continue;
                 }
 
+                for &var in valid_vars {
+                    logup_ctx.range_check_signed::<C, Builder>(api, var, n_bits)?;
+                }
+
                 let hint_out = api.new_hint(GLOBAL_AVERAGEPOOL_HINT_KEY, valid_vars, 1);
                 let y = hint_out[0];
 
