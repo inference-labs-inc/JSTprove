@@ -96,12 +96,11 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for SoftmaxLayer {
             api,
             lookup_bits,
             self.scaling,
+            U256::from(n as u64) * U256::from(self.scaling),
             compute_exp_quantized,
         );
 
         let cross_tolerance = n as u64 * self.scaling;
-        let cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(cross_tolerance)));
-        let cross_tol_bits = (2 * cross_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let zero_var = api.constant(CircuitField::<C>::from_u256(U256::from(0u64)));
         let mut out_array = ArrayD::from_elem(IxDyn(&shape), zero_var);
@@ -147,18 +146,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for SoftmaxLayer {
                 let lhs = api.mul(y, sum_exp);
                 let rhs = api.mul(exp_values[i], scale_var);
                 let cross_diff = api.sub(lhs, rhs);
-                let shifted = api.add(cross_diff, cross_tol_var);
-                logup_ctx.range_check::<C, Builder>(api, shifted, cross_tol_bits)?;
+                logup_ctx.range_check_window::<C, Builder>(api, cross_diff, cross_tolerance)?;
 
                 lane_sum = api.add(lane_sum, y);
                 *out_elem = y;
             }
-
-            let sum_tol = api.constant(CircuitField::<C>::from_u256(U256::from(n as u64)));
             let sum_diff = api.sub(lane_sum, scale_var);
-            let sum_shifted = api.add(sum_diff, sum_tol);
-            let sum_tol_bits = (2 * n + 1).next_power_of_two().trailing_zeros() as usize;
-            logup_ctx.range_check::<C, Builder>(api, sum_shifted, sum_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, sum_diff, n as u64)?;
         }
 
         exp_lookup.finalize::<C, Builder>(api);

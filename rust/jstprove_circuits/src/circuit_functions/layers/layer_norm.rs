@@ -8,31 +8,18 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 use crate::circuit_functions::{
     CircuitError,
     gadgets::{
-        LogupRangeCheckContext, euclidean_division::div_pos_integer_pow2_constant_inner,
-        i64_to_field,
+        LogupRangeCheckContext, euclidean_division::div_signed_by_constant, i64_to_field,
+        range_check::pow2_u256,
     },
-    hints::layer_norm_verified::LAYER_NORM_VERIFIED_HINT_KEY,
+    hints::layer_norm_verified::{
+        EPSILON_INVERSE, INV_STD_EXTRA_BITS, LAYER_NORM_VERIFIED_HINT_KEY,
+    },
     layers::{LayerError, LayerKind, layer_ops::LayerOp},
     utils::{
         constants::INPUT,
         onnx_model::{extract_params, get_input_name, get_param_or_default, get_w_or_b},
     },
 };
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn compute_max_norm_bits(lane_size: usize, scale_exponent: u32) -> usize {
-    let n_f64 = lane_size as f64;
-    let alpha = (1u64 << scale_exponent) as f64;
-    let max_norm = n_f64.sqrt() * alpha;
-    let raw = (max_norm.ceil() as u64)
-        .next_power_of_two()
-        .trailing_zeros() as usize;
-    raw + 1
-}
 
 #[derive(Debug)]
 pub struct LayerNormLayer {
@@ -45,6 +32,190 @@ pub struct LayerNormLayer {
     gamma: Vec<i64>,
     beta: Vec<i64>,
     max_abs_gamma: u64,
+}
+
+struct LaneWidths {
+    budget: U256,
+    budget_bits: usize,
+    mean_bits: usize,
+    inv_std_bits: usize,
+    norm_bits: usize,
+    norm_next_bits: usize,
+    epsilon_bits: usize,
+    used_bits: usize,
+}
+
+impl LaneWidths {
+    fn new<C: Config>(layer: &LayerNormLayer, lane_size: usize) -> Result<Self, CircuitError> {
+        let does_not_fit = |what: &str| -> CircuitError {
+            LayerError::Other {
+                layer: LayerKind::LayerNormalization,
+                msg: format!(
+                    "{what} does not fit the field: lane_size={lane_size}, n_bits={}, scale_exponent={}",
+                    layer.n_bits, layer.scale_exponent
+                ),
+            }
+            .into()
+        };
+        let bit_len = |value: U256| (U256::BITS - value.leading_zeros()) as usize;
+        let modulus = CircuitField::<C>::MODULUS;
+        let lane = U256::from(lane_size as u64);
+        let scale = U256::from(layer.scaling);
+        let scale_exponent = layer.scale_exponent as usize;
+
+        let budget = lane * scale * scale;
+        let budget_bits = bit_len(budget);
+        let inv_std_bits = scale_exponent + INV_STD_EXTRA_BITS;
+        let norm_bits = budget_bits.div_ceil(2) + 1;
+        let norm_next_bits = (norm_bits + 2).max(layer.n_bits.saturating_sub(scale_exponent) + 3);
+        let epsilon_bits = 2 * inv_std_bits - 15;
+
+        let used_max = lane
+            .checked_mul(pow2_u256(2 * (norm_next_bits - 1))? + pow2_u256(epsilon_bits - 1)?)
+            .ok_or_else(|| does_not_fit("squared norm sum"))?;
+        let used_bits = bit_len(used_max);
+        if pow2_u256(used_bits + 1)? > modulus {
+            return Err(does_not_fit("squared norm sum"));
+        }
+        if pow2_u256(layer.n_bits + inv_std_bits + 3)? > modulus {
+            return Err(does_not_fit("deviation product"));
+        }
+        if lane
+            .checked_mul(pow2_u256(layer.n_bits + 3)?)
+            .is_none_or(|bound| bound > modulus)
+        {
+            return Err(does_not_fit("lane sum"));
+        }
+        let max_abs_beta = layer.beta.iter().fold(0u64, |m, b| m.max(b.unsigned_abs()));
+        let output_term = pow2_u256(layer.n_bits)?.checked_mul(scale);
+        let affine_bound = pow2_u256(norm_bits)?
+            .checked_mul(U256::from(layer.max_abs_gamma))
+            .and_then(|v| v.checked_add(U256::from(max_abs_beta)))
+            .and_then(|v| v.checked_add(output_term?))
+            .and_then(|v| v.checked_mul(U256::from(4u64)));
+        if affine_bound.is_none_or(|bound| bound > modulus) {
+            return Err(does_not_fit("affine output term"));
+        }
+
+        Ok(Self {
+            budget,
+            budget_bits,
+            mean_bits: bit_len(lane * U256::from(2u64)),
+            inv_std_bits,
+            norm_bits,
+            norm_next_bits,
+            epsilon_bits,
+            used_bits,
+        })
+    }
+}
+
+impl LayerNormLayer {
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
+    fn constrain_lane<C: Config, Builder: RootAPI<C>>(
+        &self,
+        api: &mut Builder,
+        logup_ctx: &mut LogupRangeCheckContext,
+        widths: &LaneWidths,
+        lane_inputs: &[Variable],
+        (gamma_vars, beta_vars): (&[Variable], &[Variable]),
+        y_vars: &[Variable],
+        mean_q: Variable,
+        inv_std_q: Variable,
+    ) -> Result<(), CircuitError> {
+        let lane_size = lane_inputs.len();
+        let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(self.scaling)));
+        let n_const = api.constant(CircuitField::<C>::from_u256(U256::from(lane_size as u64)));
+        let zero_var = api.constant(CircuitField::<C>::from_u256(U256::ZERO));
+        let one_var = api.constant(CircuitField::<C>::from_u256(U256::ONE));
+        let two_var = api.constant(CircuitField::<C>::from_u256(U256::from(2u64)));
+        let budget_var = api.constant(CircuitField::<C>::from_u256(widths.budget));
+        let half_scale_var =
+            api.constant(CircuitField::<C>::from_u256(U256::from(self.scaling / 2)));
+        let scale_bits = self.scale_exponent as usize;
+
+        logup_ctx.range_check::<C, Builder>(api, inv_std_q, widths.inv_std_bits)?;
+        let inv_std_next = api.add(inv_std_q, one_var);
+
+        let mut input_sum = zero_var;
+        for &x in lane_inputs {
+            logup_ctx.range_check_signed::<C, Builder>(api, x, self.n_bits)?;
+            input_sum = api.add(input_sum, x);
+        }
+        let n_times_mean = api.mul(n_const, mean_q);
+        let mean_diff = api.sub(input_sum, n_times_mean);
+        let twice_mean_diff = api.mul(mean_diff, two_var);
+        let mean_low = api.add(twice_mean_diff, n_const);
+        logup_ctx.range_check::<C, Builder>(api, mean_low, widths.mean_bits)?;
+        let mean_high = api.sub(n_const, twice_mean_diff);
+        let mean_high = api.sub(mean_high, one_var);
+        logup_ctx.range_check::<C, Builder>(api, mean_high, widths.mean_bits)?;
+        logup_ctx.range_check_signed::<C, Builder>(api, mean_q, self.n_bits + 1)?;
+
+        let mut used = zero_var;
+        let mut used_next = zero_var;
+
+        for (i, &y) in y_vars.iter().enumerate() {
+            logup_ctx.range_check_signed::<C, Builder>(api, y, self.n_bits)?;
+
+            let dev = api.sub(lane_inputs[i], mean_q);
+            let scaled_dev = api.mul(dev, inv_std_q);
+            let norm_q = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                scaled_dev,
+                self.scaling,
+                widths.norm_bits,
+            )?;
+            let scaled_dev_next = api.mul(dev, inv_std_next);
+            let norm_next = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                scaled_dev_next,
+                self.scaling,
+                widths.norm_next_bits,
+            )?;
+
+            let norm_sq = api.mul(norm_q, norm_q);
+            used = api.add(used, norm_sq);
+            let norm_next_sq = api.mul(norm_next, norm_next);
+            used_next = api.add(used_next, norm_next_sq);
+
+            let lhs = api.mul(y, scale_var);
+            let term = api.mul(norm_q, gamma_vars[i]);
+            let rhs = api.add(term, beta_vars[i]);
+            let elem_diff = api.sub(lhs, rhs);
+            if self.scale_exponent == 0 {
+                api.assert_is_zero(elem_diff);
+            } else {
+                let affine_low = api.add(elem_diff, half_scale_var);
+                let affine_low = api.sub(affine_low, one_var);
+                logup_ctx.range_check::<C, Builder>(api, affine_low, scale_bits)?;
+                let affine_high = api.sub(half_scale_var, elem_diff);
+                logup_ctx.range_check::<C, Builder>(api, affine_high, scale_bits)?;
+            }
+        }
+
+        for (inv_std, total) in [(inv_std_q, &mut used), (inv_std_next, &mut used_next)] {
+            let inv_std_sq = api.mul(inv_std, inv_std);
+            let epsilon_term = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                inv_std_sq,
+                EPSILON_INVERSE,
+                widths.epsilon_bits,
+            )?;
+            let lane_epsilon = api.mul(epsilon_term, n_const);
+            *total = api.add(*total, lane_epsilon);
+        }
+
+        let slack = api.sub(budget_var, used);
+        logup_ctx.range_check::<C, Builder>(api, slack, widths.budget_bits)?;
+        let excess = api.sub(used_next, budget_var);
+        let excess = api.sub(excess, one_var);
+        logup_ctx.range_check::<C, Builder>(api, excess, widths.used_bits)?;
+        Ok(())
+    }
 }
 
 impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
@@ -119,98 +290,9 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
             .collect();
 
         let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(self.scaling)));
-        let n_const = api.constant(CircuitField::<C>::from_u256(U256::from(lane_size as u64)));
-        let zero_var = api.constant(CircuitField::<C>::from_u256(U256::from(0u64)));
+        let zero_var = api.constant(CircuitField::<C>::from_u256(U256::ZERO));
 
-        let n_bits = self.n_bits;
-        let signed_offset = {
-            let shift = U256::from(1u64) << (n_bits as u32 - 1);
-            CircuitField::<C>::from_u256(shift)
-        };
-        let offset_var = api.constant(signed_offset);
-
-        let max_norm_bits = compute_max_norm_bits(lane_size, self.scale_exponent);
-        let norm_offset = api.constant(CircuitField::<C>::from_u256(U256::from(
-            1u64 << max_norm_bits,
-        )));
-        let n_alpha_sq = api.constant(CircuitField::<C>::from_u256(U256::from(
-            lane_size as u64 * self.scaling * self.scaling,
-        )));
-        let norm_var_tol_native = lane_size as u64 * self.scaling * self.scaling;
-        let norm_var_tolerance = api.constant(CircuitField::<C>::from_u256(U256::from(
-            norm_var_tol_native,
-        )));
-        let norm_var_tol_bits = (2 * norm_var_tol_native)
-            .next_power_of_two()
-            .trailing_zeros() as usize;
-
-        let mean_tolerance =
-            api.constant(CircuitField::<C>::from_u256(U256::from(lane_size as u64)));
-        let mean_tol_bits = (2 * lane_size + 1).next_power_of_two().trailing_zeros() as usize;
-
-        // `per_elem_tolerance_val = scaling + 2 * max|γ_q| + 4`, computed with
-        // checked arithmetic: on overflow or if the value would push
-        // `next_power_of_two` out of range, fail the build rather than
-        // silently saturating into a panic or an unsound bound.
-        let per_elem_tolerance_val: u64 = self
-            .max_abs_gamma
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(self.scaling))
-            .and_then(|v| v.checked_add(4))
-            .ok_or_else(|| LayerError::Other {
-                layer: LayerKind::LayerNormalization,
-                msg: format!(
-                    "per-element tolerance overflow: scaling={}, max_abs_gamma={}",
-                    self.scaling, self.max_abs_gamma
-                ),
-            })?;
-        let per_elem_tol_upper: u64 = per_elem_tolerance_val
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| LayerError::Other {
-                layer: LayerKind::LayerNormalization,
-                msg: format!(
-                    "per-element tolerance bit-width overflow: tol={per_elem_tolerance_val}"
-                ),
-            })?;
-        // `u64::next_power_of_two` panics when the input exceeds `2^63`.
-        if per_elem_tol_upper > (1u64 << 63) {
-            return Err(LayerError::Other {
-                layer: LayerKind::LayerNormalization,
-                msg: format!(
-                    "per-element tolerance bit-width exceeds 63 bits: tol={per_elem_tolerance_val}"
-                ),
-            }
-            .into());
-        }
-        let per_elem_tolerance = api.constant(CircuitField::<C>::from_u256(U256::from(
-            per_elem_tolerance_val,
-        )));
-        // Range-check bit widths computed via `next_power_of_two` round up to a
-        // power-of-two width `b`, so `range_check(shifted, b)` only enforces
-        // `shifted < 2^b`, leaving the effective upper bound on the signed
-        // residual as `2^b - 1 - tol` rather than `tol`. Mirror each such check
-        // with `range_check(tol - diff, b)` to tighten both sides to |diff| ≤ tol.
-        let per_elem_tol_bits: usize =
-            per_elem_tol_upper.next_power_of_two().trailing_zeros() as usize;
-
-        let norm_div_shift_exponent: usize = 2usize
-            .saturating_mul(n_bits)
-            .saturating_add(1)
-            .max(self.scale_exponent as usize + 1);
-        let norm_div_shift_over_scale_exponent: usize =
-            norm_div_shift_exponent - self.scale_exponent as usize;
-        let norm_div_shift_u256 = U256::ONE << (norm_div_shift_exponent as u32);
-        let norm_div_shift_const = api.constant(CircuitField::<C>::from_u256(norm_div_shift_u256));
-        let norm_div_shift_over_scale_u256 =
-            U256::ONE << (norm_div_shift_over_scale_exponent as u32);
-        let norm_div_shift_over_scale_const =
-            api.constant(CircuitField::<C>::from_u256(norm_div_shift_over_scale_u256));
-
-        let mean_signed_offset_u256 = U256::ONE << (n_bits as u32);
-        let mean_signed_offset_const =
-            api.constant(CircuitField::<C>::from_u256(mean_signed_offset_u256));
-        let mean_abs_bits: usize = n_bits + 1;
+        let widths = LaneWidths::new::<C>(self, lane_size)?;
 
         let outer_size: usize = shape[..axis].iter().product();
         let flat_input: Vec<Variable> = x_input.iter().copied().collect();
@@ -220,9 +302,9 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
 
         for outer_i in 0..outer_size {
             let start = outer_i * lane_size;
-            let end = start + lane_size;
+            let lane_inputs = &flat_input[start..start + lane_size];
 
-            let mut hint_inputs: Vec<Variable> = flat_input[start..end].to_vec();
+            let mut hint_inputs: Vec<Variable> = lane_inputs.to_vec();
             hint_inputs.extend_from_slice(&gamma_vars);
             hint_inputs.extend_from_slice(&beta_vars);
             hint_inputs.push(scale_var);
@@ -232,66 +314,16 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
             let mean_q = hint_out[lane_size];
             let inv_std_q = hint_out[lane_size + 1];
 
-            logup_ctx.range_check::<C, Builder>(api, inv_std_q, n_bits)?;
-
-            let mut input_sum = zero_var;
-            for &x in &flat_input[start..end] {
-                input_sum = api.add(input_sum, x);
-            }
-            let n_times_mean = api.mul(n_const, mean_q);
-            let mean_diff = api.sub(input_sum, n_times_mean);
-            let mean_shifted = api.add(mean_diff, mean_tolerance);
-            logup_ctx.range_check::<C, Builder>(api, mean_shifted, mean_tol_bits)?;
-
-            let mean_abs_shifted = api.add(mean_q, mean_signed_offset_const);
-            logup_ctx.range_check::<C, Builder>(api, mean_abs_shifted, mean_abs_bits)?;
-
-            let mut norm_sq_sum = zero_var;
-
-            for (i, &y) in y_vars.iter().enumerate() {
-                let shifted = api.add(y, offset_var);
-                logup_ctx.range_check::<C, Builder>(api, shifted, n_bits)?;
-
-                let dev = api.sub(flat_input[start + i], mean_q);
-                let norm_unscaled = api.mul(dev, inv_std_q);
-
-                // `norm_unscaled` is a signed integer that can be negative; the
-                // unconstrained U256 IntDiv used inside the gadget requires a
-                // non-negative dividend in signed interpretation. Delegate to
-                // the shared Euclidean-division gadget, which adds the
-                // positive shift before dividing and returns the signed
-                // quotient.
-                let norm_q = div_pos_integer_pow2_constant_inner::<C, Builder>(
-                    api,
-                    logup_ctx,
-                    norm_unscaled,
-                    scale_var,
-                    norm_div_shift_const,
-                    self.scale_exponent as usize,
-                    norm_div_shift_over_scale_exponent,
-                    norm_div_shift_over_scale_const,
-                    true,
-                )?;
-
-                let norm_shifted = api.add(norm_q, norm_offset);
-                logup_ctx.range_check::<C, Builder>(api, norm_shifted, max_norm_bits + 1)?;
-
-                let norm_sq = api.mul(norm_q, norm_q);
-                norm_sq_sum = api.add(norm_sq_sum, norm_sq);
-
-                let lhs = api.mul(y, scale_var);
-                let term = api.mul(norm_q, gamma_vars[i]);
-                let rhs = api.add(term, beta_vars[i]);
-                let elem_diff = api.sub(lhs, rhs);
-                let elem_shifted = api.add(elem_diff, per_elem_tolerance);
-                logup_ctx.range_check::<C, Builder>(api, elem_shifted, per_elem_tol_bits)?;
-                let elem_mirrored = api.sub(per_elem_tolerance, elem_diff);
-                logup_ctx.range_check::<C, Builder>(api, elem_mirrored, per_elem_tol_bits)?;
-            }
-
-            let var_diff = api.sub(norm_sq_sum, n_alpha_sq);
-            let var_shifted = api.add(var_diff, norm_var_tolerance);
-            logup_ctx.range_check::<C, Builder>(api, var_shifted, norm_var_tol_bits)?;
+            self.constrain_lane(
+                api,
+                logup_ctx,
+                &widths,
+                lane_inputs,
+                (&gamma_vars, &beta_vars),
+                y_vars,
+                mean_q,
+                inv_std_q,
+            )?;
 
             flat_output.extend_from_slice(y_vars);
         }
@@ -439,5 +471,146 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
             beta,
             max_abs_gamma,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit_functions::gadgets::test_support::{Cfg, Dbg, run_gadget, signed};
+    use crate::circuit_functions::hints::layer_norm_verified::compute_layer_norm_lane;
+
+    const SCALE_EXPONENT: u32 = 18;
+    const SCALE: u64 = 1 << SCALE_EXPONENT;
+    const INPUTS: [i64; 4] = [-131_072, 0, 65_536, 262_144];
+
+    fn run_lane(inputs: &[i64], adjust: impl Fn(&mut Vec<i64>, &mut i64, &mut i64)) {
+        run_lane_with(inputs, SCALE as i64, 0, adjust);
+    }
+
+    fn run_lane_with(
+        inputs: &[i64],
+        gamma_value: i64,
+        beta_value: i64,
+        adjust: impl Fn(&mut Vec<i64>, &mut i64, &mut i64),
+    ) {
+        let n = inputs.len();
+        let gamma = vec![gamma_value; n];
+        let beta = vec![beta_value; n];
+        let lane = compute_layer_norm_lane(inputs, &gamma, &beta, SCALE).unwrap();
+        let (mut ys, mut mean, mut inv_std) = (lane.outputs, lane.mean, lane.inv_std);
+        adjust(&mut ys, &mut mean, &mut inv_std);
+        run_gadget(|api, ctx| {
+            let layer = LayerNormLayer {
+                inputs: vec!["x".to_string()],
+                outputs: vec!["y".to_string()],
+                axis: 0,
+                scaling: SCALE,
+                scale_exponent: SCALE_EXPONENT,
+                n_bits: 29,
+                gamma: gamma.clone(),
+                beta: beta.clone(),
+                max_abs_gamma: gamma_value.unsigned_abs(),
+            };
+            let widths = LaneWidths::new::<Cfg>(&layer, n).unwrap();
+            let to_vars = |api: &mut Dbg, values: &[i64]| -> Vec<Variable> {
+                values.iter().map(|&v| signed(api, v)).collect()
+            };
+            let x_vars = to_vars(api, inputs);
+            let gamma_vars = to_vars(api, &gamma);
+            let beta_vars = to_vars(api, &beta);
+            let y_vars = to_vars(api, &ys);
+            let mean_var = signed(api, mean);
+            let inv_std_var = signed(api, inv_std);
+            layer
+                .constrain_lane(
+                    api,
+                    ctx,
+                    &widths,
+                    &x_vars,
+                    (&gamma_vars, &beta_vars),
+                    &y_vars,
+                    mean_var,
+                    inv_std_var,
+                )
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn exact_lane_accepted() {
+        run_lane(&INPUTS, |_, _, _| {});
+    }
+
+    #[test]
+    fn constant_lane_accepted() {
+        run_lane(&[700; 4], |_, _, _| {});
+    }
+
+    #[test]
+    fn wide_spread_lane_accepted() {
+        run_lane(&[-131_072_000, 0, 131_072_000], |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_inv_std_rejected() {
+        run_lane(&INPUTS, |ys, _, inv_std| {
+            *inv_std = 0;
+            ys.fill(0);
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn inv_std_one_unit_high_rejected() {
+        run_lane_with(&INPUTS, 0, 0, |_, _, inv_std| *inv_std += 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn inv_std_one_unit_low_rejected() {
+        run_lane_with(&INPUTS, 0, 0, |_, _, inv_std| *inv_std -= 1);
+    }
+
+    #[test]
+    fn zero_gamma_lane_accepted() {
+        run_lane_with(&INPUTS, 0, 0, |_, _, _| {});
+    }
+
+    #[test]
+    fn half_up_mean_tie_accepted() {
+        run_lane(&[-1, 0], |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic]
+    fn lower_mean_at_tie_rejected() {
+        run_lane_with(&[-1, 0], 0, 0, |_, mean, _| *mean -= 1);
+    }
+
+    #[test]
+    fn half_up_output_tie_accepted() {
+        run_lane_with(&[700; 4], SCALE as i64, (SCALE / 2) as i64, |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic]
+    fn lower_output_at_tie_rejected() {
+        run_lane_with(&[700; 4], SCALE as i64, (SCALE / 2) as i64, |ys, _, _| {
+            ys[0] -= 1;
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn output_one_unit_off_rejected() {
+        run_lane(&INPUTS, |ys, _, _| ys[0] += 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn mean_one_unit_off_rejected() {
+        run_lane(&INPUTS, |_, mean, _| *mean += 1);
     }
 }

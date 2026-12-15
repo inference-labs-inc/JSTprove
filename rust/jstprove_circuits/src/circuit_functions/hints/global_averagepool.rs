@@ -1,8 +1,7 @@
-use ethnum::U256;
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
-use super::field_to_i64;
+use super::{field_to_i64, i64_to_field, round_half_up_div};
 
 pub const GLOBAL_AVERAGEPOOL_HINT_KEY: &str = "jstprove.global_averagepool_hint";
 
@@ -30,21 +29,9 @@ pub fn global_averagepool_hint<F: FieldArith>(
 
     let n = inputs.len() as i128;
     let sum: i128 = inputs.iter().map(|&x| i128::from(field_to_i64(x))).sum();
-    let quotient = sum / n;
-    let remainder = sum % n;
-    let double_abs_rem = 2 * remainder.abs();
-    let y_q = if double_abs_rem > n || (double_abs_rem == n && remainder > 0) {
-        (quotient + remainder.signum()) as i64
-    } else {
-        quotient as i64
-    };
-
-    outputs[0] = if y_q >= 0 {
-        F::from_u256(U256::from(y_q as u64))
-    } else {
-        let mag = U256::from(y_q.unsigned_abs());
-        F::from_u256(F::MODULUS - mag)
-    };
+    let y_q = i64::try_from(round_half_up_div(sum, n))
+        .map_err(|_| Error::UserError("global_averagepool_hint: mean exceeds i64".to_string()))?;
+    outputs[0] = i64_to_field(y_q);
     Ok(())
 }
 
@@ -55,14 +42,7 @@ mod tests {
 
     type F = BN254Fr;
 
-    fn field(n: i64) -> F {
-        if n >= 0 {
-            F::from_u256(U256::from(n as u64))
-        } else {
-            let mag = U256::from(n.unsigned_abs());
-            F::from_u256(F::MODULUS - mag)
-        }
-    }
+    use crate::circuit_functions::hints::i64_to_field as field;
 
     fn run_hint(values: &[i64]) -> i64 {
         let inputs: Vec<F> = values.iter().map(|&v| field(v)).collect();

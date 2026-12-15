@@ -7,7 +7,12 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 
 use crate::circuit_functions::{
     CircuitError,
-    gadgets::{DecomposedExpLookup, function_lookup_bits, range_check::LogupRangeCheckContext},
+    gadgets::{
+        DecomposedExpLookup,
+        euclidean_division::div_signed_by_constant,
+        function_lookup_bits,
+        range_check::{LogupRangeCheckContext, pow2_u256},
+    },
     hints::{exp::compute_exp_quantized, gelu::GELU_HINT_KEY},
     layers::{LayerError, LayerKind, layer_ops::LayerOp},
     utils::{
@@ -23,6 +28,7 @@ const GELU_COEF: f64 = 0.044_715;
 pub struct GeluLayer {
     inputs: Vec<String>,
     outputs: Vec<String>,
+    n_bits: usize,
     scaling: u64,
     scale_exponent: u32,
 }
@@ -49,7 +55,6 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
         let shape = x_input.shape().to_vec();
         let scale = self.scaling;
         let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(scale)));
-        let scale_sq_var = api.constant(CircuitField::<C>::from_u256(U256::from(scale * scale)));
         let zero_var = api.constant(CircuitField::<C>::from_u256(U256::from(0u64)));
 
         let coef_q = (GELU_COEF * scale as f64).round() as u64;
@@ -59,16 +64,23 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
         let outer_coef_var = api.constant(CircuitField::<C>::from_u256(U256::from(outer_coef_q)));
 
         let cross_tolerance = 5u64 * scale;
-        let cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(cross_tolerance)));
-        let cross_tol_bits = (2 * cross_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let lookup_bits = function_lookup_bits(self.scale_exponent);
         let mut decomposed = DecomposedExpLookup::build::<C, Builder>(
             api,
             lookup_bits,
             scale,
+            pow2_u256(self.n_bits - 1)?,
             compute_exp_quantized,
         );
+
+        let signed_bits = |magnitude: u128| (u128::BITS - magnitude.leading_zeros()) as usize + 1;
+        let scale_wide = u128::from(scale);
+        let x_max = 1u128 << (lookup_bits - 1);
+        let x_sq_max = x_max * x_max / scale_wide + 1;
+        let coef_x2_max = u128::from(coef_q) * x_sq_max / scale_wide + 1;
+        let coef_x3_max = coef_x2_max * x_max / scale_wide + 1;
+        let z_max = u128::from(outer_coef_q) * (x_max + coef_x3_max) / scale_wide + 1;
 
         let mut out_storage: Vec<Variable> = Vec::with_capacity(x_input.len());
 
@@ -76,52 +88,54 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
             let hint_out = api.new_hint(GELU_HINT_KEY, &[x, scale_var], 1);
             let y = hint_out[0];
 
+            logup_ctx.range_check_signed::<C, Builder>(api, y, self.n_bits)?;
+            logup_ctx.range_check_signed::<C, Builder>(api, x, lookup_bits)?;
+
             let x_sq = api.mul(x, x);
-            let x_sq_div_alpha = api.unconstrained_int_div(x_sq, scale_var);
-            let x_sq_rem = api.unconstrained_mod(x_sq, scale_var);
-            let x_sq_recon = api.mul(x_sq_div_alpha, scale_var);
-            let x_sq_recon = api.add(x_sq_recon, x_sq_rem);
-            api.assert_is_equal(x_sq_recon, x_sq);
-            logup_ctx.range_check::<C, Builder>(api, x_sq_rem, self.scale_exponent as usize)?;
-
-            let x_cubed_a2 = api.mul(x_sq_div_alpha, x);
-
-            let coef_x3 = api.mul(coef_var, x_cubed_a2);
-            let coef_x3_div = api.unconstrained_int_div(coef_x3, scale_sq_var);
-            let coef_x3_rem = api.unconstrained_mod(coef_x3, scale_sq_var);
-            let coef_x3_recon = api.mul(coef_x3_div, scale_sq_var);
-            let coef_x3_recon = api.add(coef_x3_recon, coef_x3_rem);
-            api.assert_is_equal(coef_x3_recon, coef_x3);
-            logup_ctx.range_check::<C, Builder>(
+            let x_sq_div_alpha = div_signed_by_constant::<C, Builder>(
                 api,
-                coef_x3_rem,
-                2 * self.scale_exponent as usize,
+                logup_ctx,
+                x_sq,
+                scale,
+                signed_bits(x_sq_max),
+            )?;
+
+            let coef_x2 = api.mul(coef_var, x_sq_div_alpha);
+            let coef_x2_div = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                coef_x2,
+                scale,
+                signed_bits(coef_x2_max),
+            )?;
+            let coef_x3 = api.mul(coef_x2_div, x);
+            let coef_x3_div = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                coef_x3,
+                scale,
+                signed_bits(coef_x3_max),
             )?;
 
             let inner = api.add(x, coef_x3_div);
-
             let z_a2 = api.mul(outer_coef_var, inner);
-            let z = api.unconstrained_int_div(z_a2, scale_var);
-            let z_rem = api.unconstrained_mod(z_a2, scale_var);
-            let z_recon = api.mul(z, scale_var);
-            let z_recon = api.add(z_recon, z_rem);
-            api.assert_is_equal(z_recon, z_a2);
-            logup_ctx.range_check::<C, Builder>(api, z_rem, self.scale_exponent as usize)?;
+            let z = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                z_a2,
+                scale,
+                signed_bits(z_max),
+            )?;
 
             let neg_z = api.sub(zero_var, z);
             let exp_neg_z = decomposed.verify_exp::<C, Builder>(api, logup_ctx, neg_z)?;
 
             let denom = api.add(scale_var, exp_neg_z);
-            let sigmoid_times_denom = api.mul(scale_var, denom);
 
             let x_times_scale = api.mul(x, scale_var);
             let lhs = api.mul(y, denom);
             let diff = api.sub(lhs, x_times_scale);
-            let shifted = api.add(diff, cross_tol_var);
-            logup_ctx.range_check::<C, Builder>(api, shifted, cross_tol_bits)?;
-
-            let _ = sigmoid_times_denom;
-
+            logup_ctx.range_check_window::<C, Builder>(api, diff, cross_tolerance)?;
             out_storage.push(y);
         }
 
@@ -145,7 +159,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
         _optimization_pattern: crate::circuit_functions::utils::graph_pattern_matching::PatternRegistry,
         _is_rescale: bool,
         _index: usize,
-        _layer_context: &crate::circuit_functions::utils::build_layers::BuildLayerContext,
+        layer_context: &crate::circuit_functions::utils::build_layers::BuildLayerContext,
     ) -> Result<Box<dyn LayerOp<C, Builder>>, CircuitError> {
         layer
             .inputs
@@ -199,6 +213,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
         Ok(Box::new(Self {
             inputs: layer.inputs.clone(),
             outputs: layer.outputs.clone(),
+            n_bits: layer_context.n_bits_for(&layer.name),
             scaling,
             scale_exponent: circuit_params.scale_exponent,
         }))

@@ -491,9 +491,9 @@ pub fn query_count_by_key_hint<F: Field>(inputs: &[F], outputs: &mut [F]) -> Res
     let table = &inputs[1..=table_size];
     let query_keys = &inputs[(table_size + 1)..];
 
-    let mut table_map: HashMap<u32, usize> = HashMap::new();
+    let mut table_map: HashMap<U256, usize> = HashMap::new();
     for key in query_keys {
-        let key_value = key.to_u256().as_u32();
+        let key_value = key.to_u256();
         *table_map.entry(key_value).or_insert(0) += 1;
     }
 
@@ -503,8 +503,7 @@ pub fn query_count_by_key_hint<F: Field>(inputs: &[F], outputs: &mut [F]) -> Res
                 "table entry index exceeds output length".into(),
             ));
         }
-        let key_value = value.to_u256().as_u32();
-        let count = table_map.get(&key_value).copied().unwrap_or(0);
+        let count = table_map.get(&value.to_u256()).copied().unwrap_or(0);
         outputs_u32[i] = count as u32;
     }
     for i in 0..outputs.len() {

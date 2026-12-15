@@ -9,21 +9,21 @@
 // All values are fixed-point at scale α = 2^scale_exponent:
 //   x_i_q = round(x_i_real * α)
 //   w_i_q = round(w_i_real * α)
-//   y_q   = round(sum(x_i_q * w_i_q) / α)
+//   y_q   = floor((sum(x_i_q * w_i_q) + α / 2) / α)
 //
 // # Hint input layout
 // `[x_corner_0, ..., x_corner_{n-1}, w_corner_0, ..., w_corner_{n-1}, scale]`
 // where n = (inputs.len() - 1) / 2.
 //
-// # Soundness caveat
-// The hint computes the interpolation outside the circuit; the circuit
-// constrains the output via a LogUp range check (non-negative and bounded).
+// # Constraint
+// The circuit checks `0 <= sum + α / 2 - y_q * α < α` and a signed range check
+// on `y_q`, which fixes `y_q` to the rounding above for signed sums.
 
 use ethnum::U256;
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
-use super::field_to_i64;
+use super::{field_to_i64, i64_to_field, round_half_up_div};
 
 /// Hint key for registration and look-up.
 pub const RESIZE_HINT_KEY: &str = "jstprove.resize_hint";
@@ -38,8 +38,8 @@ pub const RESIZE_HINT_KEY: &str = "jstprove.resize_hint";
 /// - `inputs[2*n_corners]`: the scale factor `scale = 2^scale_exponent`.
 ///
 /// # Output (length = 1)
-/// - `outputs[0]`: `round(sum(x_i_q * w_i_q) / scale)`, clamped to
-///   `[0, i64::MAX]`, stored as a field element.
+/// - `outputs[0]`: `floor((sum(x_i_q * w_i_q) + scale / 2) / scale)`, stored as a
+///   signed field element.
 ///
 /// # Errors
 /// Returns [`Error::UserError`] when input/output lengths are invalid or
@@ -100,28 +100,16 @@ pub fn resize_hint<F: FieldArith>(inputs: &[F], outputs: &mut [F]) -> Result<(),
         })?;
     }
 
-    // y_q = round(sum / scale), clamped to [0, i64::MAX]
-    let scale_i128 = i128::from(scale_u64);
-    let half = scale_i128 / 2;
-    let y_q: i64 = if sum_i128 >= 0 {
-        let rounded = (sum_i128 + half) / scale_i128;
-        if rounded > i128::from(i64::MAX) {
-            i64::MAX
-        } else {
-            rounded as i64
-        }
-    } else {
-        // Negative sum — clamp to 0 (resize of non-negative activations).
-        0
-    };
-
-    outputs[0] = F::from_u256(U256::from(y_q as u64));
+    let y_q = i64::try_from(round_half_up_div(sum_i128, i128::from(scale_u64)))
+        .map_err(|_| Error::UserError("resize_hint: result exceeds i64".to_string()))?;
+    outputs[0] = i64_to_field(y_q);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuit_functions::hints::i64_to_field as field;
     use ethnum::U256;
     use expander_compiler::field::BN254Fr;
 
@@ -136,12 +124,7 @@ mod tests {
         let n = x_vals.len();
         let mut inputs = Vec::with_capacity(2 * n + 1);
         for &x in x_vals {
-            if x >= 0 {
-                inputs.push(field_pos(x as u64));
-            } else {
-                let mag = U256::from(x.unsigned_abs());
-                inputs.push(F::from_u256(F::MODULUS - mag));
-            }
+            inputs.push(field(x));
         }
         for &w in w_vals {
             inputs.push(field_pos(w));
@@ -149,7 +132,7 @@ mod tests {
         inputs.push(field_pos(scale));
         let mut outputs = [F::zero()];
         resize_hint::<F>(&inputs, &mut outputs).unwrap();
-        outputs[0].to_u256().as_u64() as i64
+        field_to_i64(outputs[0])
     }
 
     #[test]
@@ -199,6 +182,17 @@ mod tests {
         assert!(resize_hint::<F>(&[F::zero(); 2], &mut outputs).is_err());
         // 4 inputs is even — invalid
         assert!(resize_hint::<F>(&[F::zero(); 4], &mut outputs).is_err());
+    }
+
+    #[test]
+    fn negative_interpolation_is_signed() {
+        assert_eq!(run_hint(&[-100, -300], &[128, 128], 256), -200);
+    }
+
+    #[test]
+    fn negative_tie_rounds_up() {
+        assert_eq!(run_hint(&[-1], &[128], 256), 0);
+        assert_eq!(run_hint(&[-3], &[128], 256), -1);
     }
 
     #[test]

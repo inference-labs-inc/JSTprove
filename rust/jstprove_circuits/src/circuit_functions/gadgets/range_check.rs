@@ -186,6 +186,17 @@ pub struct LogupRangeCheckContext {
     pub table: LogUpRangeProofTable,
 }
 
+/// # Errors
+///
+/// Returns `CircuitError` if `exponent` is 256 or more.
+pub fn pow2_u256(exponent: usize) -> Result<U256, CircuitError> {
+    u32::try_from(exponent)
+        .ok()
+        .filter(|&e| e < U256::BITS)
+        .map(|e| U256::ONE << e)
+        .ok_or_else(|| CircuitError::Other(format!("2^{exponent} exceeds U256")))
+}
+
 impl LogupRangeCheckContext {
     /// Create a context with user-specified `chunk_bits`.
     ///
@@ -260,6 +271,55 @@ impl LogupRangeCheckContext {
         self.table.rangeproof::<C, B>(api, value, n_bits);
 
         Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// Returns `CircuitError` if `n_bits` is outside `1..=128`.
+    pub fn range_check_signed<C: Config, B: RootAPI<C>>(
+        &mut self,
+        api: &mut B,
+        value: Variable,
+        n_bits: usize,
+    ) -> Result<(), CircuitError> {
+        if n_bits == 0 || n_bits > 128 {
+            return Err(CircuitError::Other(format!(
+                "range_check_signed: n_bits={n_bits} outside 1..=128"
+            )));
+        }
+        let offset = api.constant(CircuitField::<C>::from_u256(pow2_u256(n_bits - 1)?));
+        let shifted = api.add(value, offset);
+        self.range_check::<C, B>(api, shifted, n_bits)
+    }
+
+    /// # Errors
+    ///
+    /// Returns `CircuitError` if `2 * tolerance` overflows `u64`, the window does
+    /// not fit the field, or a range check fails to register.
+    pub fn range_check_window<C: Config, B: RootAPI<C>>(
+        &mut self,
+        api: &mut B,
+        diff: Variable,
+        tolerance: u64,
+    ) -> Result<(), CircuitError> {
+        let span = tolerance.checked_mul(2).ok_or_else(|| {
+            CircuitError::Other(format!("range_check_window: 2 * {tolerance} overflows u64"))
+        })?;
+        if span == 0 {
+            api.assert_is_zero(diff);
+            return Ok(());
+        }
+        let bits = (u64::BITS - span.leading_zeros()) as usize;
+        if pow2_u256(bits + 1)? > CircuitField::<C>::MODULUS {
+            return Err(CircuitError::Other(format!(
+                "range_check_window: tolerance {tolerance} is too large for the field"
+            )));
+        }
+        let tolerance_var = api.constant(CircuitField::<C>::from_u256(U256::from(tolerance)));
+        let lower = api.add(diff, tolerance_var);
+        self.range_check::<C, B>(api, lower, bits)?;
+        let upper = api.sub(tolerance_var, diff);
+        self.range_check::<C, B>(api, upper, bits)
     }
 
     /// Finalize all accumulated LogUp queries and enforce the global consistency
@@ -355,5 +415,73 @@ mod tests {
             super::super::chunk_table::lookup(22, 64, 1_000),
             DEFAULT_LOGUP_CHUNK_BITS
         );
+    }
+
+    use crate::circuit_functions::gadgets::test_support::{Cfg, Dbg, run_gadget, signed};
+
+    fn window(diff: i64, tolerance: u64) {
+        run_gadget(|api, ctx| {
+            let d = signed(api, diff);
+            ctx.range_check_window::<Cfg, Dbg>(api, d, tolerance)
+                .expect("window registers");
+        });
+    }
+
+    fn signed_range(value: i64, n_bits: usize) {
+        run_gadget(|api, ctx| {
+            let v = signed(api, value);
+            ctx.range_check_signed::<Cfg, Dbg>(api, v, n_bits)
+                .expect("signed range registers");
+        });
+    }
+
+    #[test]
+    fn window_accepts_both_edges() {
+        for diff in [-1280, -1, 0, 1, 1280] {
+            window(diff, 1280);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn window_rejects_above_tolerance() {
+        window(1281, 1280);
+    }
+
+    #[test]
+    #[should_panic]
+    fn window_rejects_below_tolerance() {
+        window(-1281, 1280);
+    }
+
+    #[test]
+    #[should_panic]
+    fn window_rejects_offset_inside_old_one_sided_span() {
+        window(9 * 256, 5 * 256);
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_window_rejects_nonzero() {
+        window(1, 0);
+    }
+
+    #[test]
+    fn signed_range_accepts_both_edges() {
+        for value in [-(1 << 15), -1, 0, 1, (1 << 15) - 1] {
+            signed_range(value, 16);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn signed_range_rejects_above() {
+        signed_range(1 << 15, 16);
+    }
+
+    #[test]
+    #[should_panic]
+    fn signed_range_rejects_below() {
+        signed_range(-(1 << 15) - 1, 16);
     }
 }

@@ -97,13 +97,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GlobalAveragePoolLa
 
                 if n_valid == 1 {
                     let y = valid_vars[0];
-                    logup_ctx.range_check::<C, Builder>(api, y, n_bits)?;
+                    logup_ctx.range_check_signed::<C, Builder>(api, y, n_bits)?;
                     out_storage.push(y);
                     continue;
                 }
 
                 for &var in valid_vars {
-                    logup_ctx.range_check::<C, Builder>(api, var, n_bits)?;
+                    logup_ctx.range_check_signed::<C, Builder>(api, var, n_bits)?;
                 }
 
                 let hint_out = api.new_hint(GLOBAL_AVERAGEPOOL_HINT_KEY, valid_vars, 1);
@@ -131,7 +131,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GlobalAveragePoolLa
                 let t = api.sub(nm1_const, s);
                 logup_ctx.range_check::<C, Builder>(api, t, k)?;
 
-                logup_ctx.range_check::<C, Builder>(api, y, n_bits)?;
+                logup_ctx.range_check_signed::<C, Builder>(api, y, n_bits)?;
 
                 out_storage.push(y);
             }

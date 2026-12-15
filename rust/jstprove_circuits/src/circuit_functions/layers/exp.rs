@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use ethnum::U256;
 use ndarray::{ArrayD, IxDyn};
 
 use expander_compiler::frontend::{Config, RootAPI, Variable};
@@ -41,6 +42,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ExpLayer {
             api,
             lookup_bits,
             self.scaling,
+            U256::ONE,
             compute_exp_quantized,
         );
 

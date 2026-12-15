@@ -187,18 +187,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for AveragePoolLayer {
                         // n_valid = 1: mean is the element itself, no rounding.
                         if n_valid == 1 {
                             let y = valid_vars[0];
-                            logup_ctx.range_check::<C, Builder>(api, y, n_bits)?;
+                            logup_ctx.range_check_signed::<C, Builder>(api, y, n_bits)?;
                             out_storage.push(y);
                             continue;
                         }
 
-                        // ── Input range checks (enforce non-negative activations) ─
-                        // Sound because AveragePool is always after non-negative ops
-                        // (e.g. ReLU). Enforcing this in the circuit makes the y >= 0
-                        // range check sound; a malicious prover cannot supply negative
-                        // inputs that average to a clamped zero.
                         for &var in &valid_vars {
-                            logup_ctx.range_check::<C, Builder>(api, var, n_bits)?;
+                            logup_ctx.range_check_signed::<C, Builder>(api, var, n_bits)?;
                         }
 
                         // ── Hint ────────────────────────────────────────────
@@ -240,7 +235,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for AveragePoolLayer {
                         logup_ctx.range_check::<C, Builder>(api, t, k)?;
 
                         // ── Output range check ───────────────────────────────
-                        logup_ctx.range_check::<C, Builder>(api, y, n_bits)?;
+                        logup_ctx.range_check_signed::<C, Builder>(api, y, n_bits)?;
 
                         out_storage.push(y);
                     }

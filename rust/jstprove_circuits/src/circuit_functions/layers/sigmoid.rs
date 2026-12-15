@@ -44,14 +44,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for SigmoidLayer {
         let zero_var = api.constant(CircuitField::<C>::from_u256(U256::from(0u64)));
 
         let cross_tolerance = 2u64 * self.scaling;
-        let cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(cross_tolerance)));
-        let cross_tol_bits = (2 * cross_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let lookup_bits = function_lookup_bits(self.scale_exponent);
         let mut decomposed = DecomposedExpLookup::build::<C, Builder>(
             api,
             lookup_bits,
             self.scaling,
+            U256::from(self.scaling),
             compute_exp_quantized,
         );
 
@@ -71,8 +70,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for SigmoidLayer {
             let denom = api.add(scale_var, exp_neg_x);
             let lhs = api.mul(y, denom);
             let diff = api.sub(lhs, scale_sq);
-            let shifted = api.add(diff, cross_tol_var);
-            logup_ctx.range_check::<C, Builder>(api, shifted, cross_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, diff, cross_tolerance)?;
 
             out_storage.push(y);
         }

@@ -1909,5 +1909,5 @@ fn compute_n_bits(alpha: i64, bound: f64) -> usize {
     if val <= 1.0 {
         return 2;
     }
-    (val.log2().ceil() as usize) + 1
+    (val.log2().floor() as usize) + 2
 }

@@ -43,7 +43,6 @@ use crate::circuit_functions::{
     CircuitError,
     gadgets::range_check::LogupRangeCheckContext,
     hints::gridsample::GRIDSAMPLE_HINT_KEY,
-    hints::gridsample_dynamic::{GRIDSAMPLE_DYNAMIC_HINT_KEY, GRIDSAMPLE_DYNAMIC_OUTPUTS},
     layers::{LayerError, LayerKind, layer_ops::LayerOp},
     utils::{
         constants::INPUT,
@@ -69,19 +68,6 @@ enum GridSampleInterp {
         per_output: Vec<BilinearOutputSpec>,
         n_bits: usize,
         scaling: u64,
-    },
-    Dynamic {
-        grid_name: String,
-        n: usize,
-        c: usize,
-        h_in: usize,
-        w_in: usize,
-        h_out: usize,
-        w_out: usize,
-        n_bits: usize,
-        scaling: u64,
-        align_corners: bool,
-        padding_mode_code: i64,
     },
 }
 
@@ -390,105 +376,8 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GridSampleLayer {
                     let remainder = api.sub(sum_plus_half, y_times_scale);
                     logup_ctx.range_check::<C, Builder>(api, remainder, scale_exp)?;
 
-                    logup_ctx.range_check::<C, Builder>(api, y, *n_bits)?;
+                    logup_ctx.range_check_signed::<C, Builder>(api, y, *n_bits)?;
                     out_vars.push(y);
-                }
-
-                out_vars
-            }
-
-            GridSampleInterp::Dynamic {
-                grid_name,
-                n,
-                c,
-                h_in,
-                w_in,
-                h_out,
-                w_out,
-                n_bits,
-                scaling,
-                align_corners,
-                padding_mode_code,
-            } => {
-                let grid_input = input
-                    .get(grid_name)
-                    .ok_or_else(|| LayerError::MissingInput {
-                        layer: LayerKind::GridSample,
-                        name: grid_name.clone(),
-                    })?;
-                let grid_flat = grid_input
-                    .as_slice()
-                    .ok_or_else(|| LayerError::InvalidShape {
-                        layer: LayerKind::GridSample,
-                        msg: "grid tensor is not contiguous".to_string(),
-                    })?;
-
-                let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(*scaling)));
-                let scale_exp = scaling.trailing_zeros() as usize;
-                let half_scale =
-                    api.constant(CircuitField::<C>::from_u256(U256::from(*scaling / 2)));
-                let h_in_var = api.constant(CircuitField::<C>::from_u256(U256::from(*h_in as u64)));
-                let w_in_var = api.constant(CircuitField::<C>::from_u256(U256::from(*w_in as u64)));
-                let ac_var = api.constant(CircuitField::<C>::from_u256(U256::from(u64::from(
-                    *align_corners,
-                ))));
-                let pm_var = api.constant(CircuitField::<C>::from_u256(U256::from(
-                    *padding_mode_code as u64,
-                )));
-
-                let channel_size = h_in * w_in;
-                let total_out = n * c * h_out * w_out;
-                let mut out_vars = Vec::with_capacity(total_out);
-
-                for bn in 0..*n {
-                    for bc in 0..*c {
-                        let channel_offset = bn * c * channel_size + bc * channel_size;
-                        let channel_data: Vec<Variable> = (0..channel_size)
-                            .map(|i| data_flat[channel_offset + i])
-                            .collect();
-
-                        for bh in 0..*h_out {
-                            for bw in 0..*w_out {
-                                let sp = bn * h_out * w_out + bh * w_out + bw;
-                                let x_norm_var = grid_flat[sp * 2];
-                                let y_norm_var = grid_flat[sp * 2 + 1];
-
-                                let mut hint_inputs = Vec::with_capacity(5 + channel_size + 2);
-                                hint_inputs.push(scale_var);
-                                hint_inputs.push(h_in_var);
-                                hint_inputs.push(w_in_var);
-                                hint_inputs.push(ac_var);
-                                hint_inputs.push(pm_var);
-                                hint_inputs.extend_from_slice(&channel_data);
-                                hint_inputs.push(x_norm_var);
-                                hint_inputs.push(y_norm_var);
-
-                                let hint_out = api.new_hint(
-                                    GRIDSAMPLE_DYNAMIC_HINT_KEY,
-                                    &hint_inputs,
-                                    GRIDSAMPLE_DYNAMIC_OUTPUTS,
-                                );
-                                let y = hint_out[0];
-                                let corner_vars = &hint_out[1..5];
-                                let weight_vars = &hint_out[5..9];
-
-                                let mut weighted_sum =
-                                    api.constant(CircuitField::<C>::from_u256(U256::from(0u64)));
-                                for i in 0..4 {
-                                    let product = api.mul(corner_vars[i], weight_vars[i]);
-                                    weighted_sum = api.add(weighted_sum, product);
-                                }
-
-                                let sum_plus_half = api.add(weighted_sum, half_scale);
-                                let y_times_scale = api.mul(y, scale_var);
-                                let remainder = api.sub(sum_plus_half, y_times_scale);
-                                logup_ctx.range_check::<C, Builder>(api, remainder, scale_exp)?;
-
-                                logup_ctx.range_check::<C, Builder>(api, y, *n_bits)?;
-                                out_vars.push(y);
-                            }
-                        }
-                    }
                 }
 
                 out_vars
@@ -642,7 +531,14 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GridSampleLayer {
             }
         };
 
-        let interp = if let Some(grid_array) = grid_const {
+        let grid_array = grid_const.ok_or_else(|| LayerError::Other {
+            layer: LayerKind::GridSample,
+            msg: format!(
+                "grid tensor '{grid_name}' must be a compile-time constant; runtime grids are not supported"
+            ),
+        })?;
+
+        let interp = {
             let grid_flat = grid_array
                 .as_slice()
                 .ok_or_else(|| LayerError::InvalidShape {
@@ -684,26 +580,6 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GridSampleLayer {
                     n_bits,
                     scaling,
                 }
-            }
-        } else {
-            let padding_mode_code: i64 = match padding_mode.as_str() {
-                "zeros" => 0,
-                "border" => 1,
-                _ => 2,
-            };
-            let n_bits = layer_context.n_bits_for(&layer.name);
-            GridSampleInterp::Dynamic {
-                grid_name: grid_name.clone(),
-                n,
-                c,
-                h_in,
-                w_in,
-                h_out,
-                w_out,
-                n_bits,
-                scaling,
-                align_corners,
-                padding_mode_code,
             }
         };
 

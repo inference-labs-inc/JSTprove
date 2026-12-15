@@ -9,7 +9,7 @@
 // All values are fixed-point at scale α = 2^scale_exponent:
 //   x_i_q = round(x_i_real * α)
 //   w_i_q = round(w_i_real * α)
-//   y_q   = round(sum(x_i_q * w_i_q) / α)
+//   y_q   = floor((sum(x_i_q * w_i_q) + α / 2) / α)
 //
 // Out-of-bounds corners (zeros padding) have w_i_q = 0 and do not contribute.
 //
@@ -17,18 +17,15 @@
 // `[x_corner_0, ..., x_corner_{n-1}, w_corner_0, ..., w_corner_{n-1}, scale]`
 // where n = (inputs.len() - 1) / 2 (always 4 for standard bilinear).
 //
-// # Soundness caveat
-// The hint computes the interpolation outside the circuit. Because bilinear
-// weighted sums of signed pixel values can be negative, the output is a signed
-// field element (two's complement mod p). The circuit currently applies a
-// non-negative LogUp range check, so honest negative outputs are unprovable
-// (liveness gap — full signed constraint is a planned future fix).
+// # Constraint
+// The circuit checks `0 <= sum + α / 2 - y_q * α < α` and a signed range check
+// on `y_q`, which fixes `y_q` to the rounding above for signed sums.
 
 use ethnum::U256;
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
-use super::field_to_i64;
+use super::{field_to_i64, i64_to_field, round_half_up_div};
 
 /// Hint key for registration and look-up.
 pub const GRIDSAMPLE_HINT_KEY: &str = "jstprove.gridsample_hint";
@@ -43,8 +40,8 @@ pub const GRIDSAMPLE_HINT_KEY: &str = "jstprove.gridsample_hint";
 /// - `inputs[2*n_corners]`: the scale factor `scale = 2^scale_exponent`.
 ///
 /// # Output (length = 1)
-/// - `outputs[0]`: `round(sum(x_i_q * w_i_q) / scale)`, clamped to
-///   `[i64::MIN, i64::MAX]`, stored as a signed field element (two's complement
+/// - `outputs[0]`: `floor((sum(x_i_q * w_i_q) + scale / 2) / scale)`, stored as a
+///   signed field element (two's complement
 ///   mod p: negative values encoded as `p - |y_q|`).
 ///
 /// # Errors
@@ -113,42 +110,9 @@ pub fn gridsample_hint<F: FieldArith>(inputs: &[F], outputs: &mut [F]) -> Result
         })?;
     }
 
-    // y_q = round(sum / scale), clamped to [i64::MIN, i64::MAX].
-    let scale_i128 = i128::from(scale_u64);
-    let half = scale_i128 / 2;
-    let y_q: i64 = if sum_i128 >= 0 {
-        let rounded = (sum_i128 + half) / scale_i128;
-        if rounded > i128::from(i64::MAX) {
-            i64::MAX
-        } else {
-            rounded as i64
-        }
-    } else {
-        // Negative sum — compute signed rounding (symmetric half-away-from-zero).
-        let rounded = (sum_i128 - half) / scale_i128;
-        if rounded < i128::from(i64::MIN) {
-            i64::MIN
-        } else {
-            rounded as i64
-        }
-    };
-
-    // Reject negative results: the circuit applies a non-negative LogUp range
-    // check, so a negative y_q would produce an unprovable witness.
-    if y_q < 0 {
-        return Err(Error::UserError(format!(
-            "gridsample_hint: negative interpolation result {y_q} cannot be proven by the \
-             circuit's non-negative range check (liveness gap; planned fix: signed range check)"
-        )));
-    }
-
-    // Encode result as field element (two's complement for negatives).
-    outputs[0] = if y_q >= 0 {
-        F::from_u256(U256::from(y_q as u64))
-    } else {
-        let mag = U256::from(y_q.unsigned_abs());
-        F::from_u256(F::MODULUS - mag)
-    };
+    let y_q = i64::try_from(round_half_up_div(sum_i128, i128::from(scale_u64)))
+        .map_err(|_| Error::UserError("gridsample_hint: result exceeds i64".to_string()))?;
+    outputs[0] = i64_to_field(y_q);
     Ok(())
 }
 
@@ -230,6 +194,11 @@ mod tests {
         let mut outputs = [F::zero()];
         assert!(gridsample_hint::<F>(&[F::zero(); 2], &mut outputs).is_err());
         assert!(gridsample_hint::<F>(&[F::zero(); 4], &mut outputs).is_err());
+    }
+
+    #[test]
+    fn negative_tie_rounds_up() {
+        assert_eq!(run_hint(&[-3], &[128], 256), -1);
     }
 
     #[test]
