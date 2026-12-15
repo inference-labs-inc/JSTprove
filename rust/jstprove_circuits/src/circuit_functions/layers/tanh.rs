@@ -40,17 +40,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for TanhLayer {
         let scale = self.scaling;
         let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(scale)));
         let cross_tolerance = 3u64 * scale;
-        let cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(cross_tolerance)));
-        let two_cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(
-            2 * cross_tolerance,
-        )));
-        let cross_tol_bits = (2 * cross_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let lookup_bits = function_lookup_bits(self.scale_exponent);
         let mut decomposed = DecomposedExpLookup::build::<C, Builder>(
             api,
             lookup_bits,
             scale,
+            self.scale_exponent as usize + 1,
             compute_exp_quantized,
         );
 
@@ -73,10 +69,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for TanhLayer {
             let rhs = api.sub(exp_2x, scale_var);
             let rhs = api.mul(rhs, scale_var);
             let diff = api.sub(lhs, rhs);
-            let shifted = api.add(diff, cross_tol_var);
-            logup_ctx.range_check::<C, Builder>(api, shifted, cross_tol_bits)?;
-            let upper_shifted = api.sub(two_cross_tol_var, shifted);
-            logup_ctx.range_check::<C, Builder>(api, upper_shifted, cross_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, diff, cross_tolerance)?;
 
             out_storage.push(y);
         }

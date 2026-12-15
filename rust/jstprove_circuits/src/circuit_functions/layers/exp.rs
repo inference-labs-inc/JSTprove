@@ -41,6 +41,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ExpLayer {
             api,
             lookup_bits,
             self.scaling,
+            0,
             compute_exp_quantized,
         );
 

@@ -7,7 +7,10 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 
 use crate::circuit_functions::{
     CircuitError,
-    gadgets::{DecomposedExpLookup, function_lookup_bits, range_check::LogupRangeCheckContext},
+    gadgets::{
+        DecomposedExpLookup, function_lookup_bits,
+        range_check::{LogupRangeCheckContext, pow2_u256},
+    },
     hints::{
         erf::{ERF_ABS_HINT_KEY, ERF_HINT_KEY},
         exp::compute_exp_quantized,
@@ -39,14 +42,23 @@ fn erf_div_rem<C: Config, B: RootAPI<C>>(
     num: Variable,
     den: Variable,
     rem_bits: usize,
+    quotient_bits: usize,
 ) -> Result<Variable, CircuitError> {
-    let q = api.unconstrained_int_div(num, den);
-    let r = api.unconstrained_mod(num, den);
-    let recon = api.mul(q, den);
+    let shift = api.constant(CircuitField::<C>::from_u256(pow2_u256(quotient_bits - 1)?));
+    let den_shift = api.mul(den, shift);
+    let shifted = api.add(num, den_shift);
+    let shifted_q = api.unconstrained_int_div(shifted, den);
+    let r = api.unconstrained_mod(shifted, den);
+    let recon = api.mul(shifted_q, den);
     let recon = api.add(recon, r);
-    api.assert_is_equal(recon, num);
+    api.assert_is_equal(recon, shifted);
     logup_ctx.range_check::<C, B>(api, r, rem_bits)?;
-    Ok(q)
+    let one = api.constant(1u32);
+    let den_minus_one = api.sub(den, one);
+    let r_headroom = api.sub(den_minus_one, r);
+    logup_ctx.range_check::<C, B>(api, r_headroom, quotient_bits)?;
+    logup_ctx.range_check::<C, B>(api, shifted_q, quotient_bits)?;
+    Ok(api.sub(shifted_q, shift))
 }
 
 impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ErfLayer {
@@ -71,6 +83,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ErfLayer {
         let shape = x_input.shape().to_vec();
         let scale = self.scaling;
         let se = self.scale_exponent as usize;
+        let qb = self.n_bits.max(self.scale_exponent as usize + 7);
         let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(scale)));
         let scale_sq_var = api.constant(CircuitField::<C>::from_u256(U256::from(scale * scale)));
         let zero_var = api.constant(CircuitField::<C>::from_u256(U256::from(0u64)));
@@ -91,22 +104,15 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ErfLayer {
         let abs_a4_var = api.constant(CircuitField::<C>::from_u256(U256::from(abs_a4_q)));
 
         let cross_tolerance = 4u64 * scale;
-        let cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(cross_tolerance)));
-        let two_cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(
-            2 * cross_tolerance,
-        )));
-        let cross_tol_bits = (2 * cross_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let t_tolerance = 2u64 * scale;
-        let t_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(t_tolerance)));
-        let two_t_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(2 * t_tolerance)));
-        let t_tol_bits = (2 * t_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let lookup_bits = function_lookup_bits(self.scale_exponent);
         let mut decomposed = DecomposedExpLookup::build::<C, Builder>(
             api,
             lookup_bits,
             scale,
+            self.scale_exponent as usize + 2,
             compute_exp_quantized,
         );
 
@@ -128,49 +134,49 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ErfLayer {
             logup_ctx.range_check::<C, Builder>(api, abs_x, self.n_bits)?;
 
             let p_abs = api.mul(p_var, abs_x);
-            let p_scaled = erf_div_rem::<C, Builder>(api, logup_ctx, p_abs, scale_var, se)?;
+            let p_scaled = erf_div_rem::<C, Builder>(api, logup_ctx, p_abs, scale_var, se, qb)?;
             let denom = api.add(scale_var, p_scaled);
 
-            let t = erf_div_rem::<C, Builder>(api, logup_ctx, scale_sq_var, denom, se + 1)?;
+            let t = erf_div_rem::<C, Builder>(api, logup_ctx, scale_sq_var, denom, se + 1, qb)?;
             logup_ctx.range_check::<C, Builder>(api, t, self.n_bits)?;
             let t_denom = api.mul(t, denom);
             let t_diff = api.sub(t_denom, scale_sq_var);
-            let t_shifted = api.add(t_diff, t_tol_var);
-            logup_ctx.range_check::<C, Builder>(api, t_shifted, t_tol_bits)?;
-            let t_upper = api.sub(two_t_tol_var, t_shifted);
-            logup_ctx.range_check::<C, Builder>(api, t_upper, t_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, t_diff, t_tolerance)?;
 
             let t_sq = api.mul(t, t);
-            let t_sq_div = erf_div_rem::<C, Builder>(api, logup_ctx, t_sq, scale_var, se)?;
+            let t_sq_div = erf_div_rem::<C, Builder>(api, logup_ctx, t_sq, scale_var, se, qb)?;
 
             let a5_tsq = api.mul(a5_var, t_sq_div);
-            let a5_tsq_div = erf_div_rem::<C, Builder>(api, logup_ctx, a5_tsq, scale_var, se)?;
+            let a5_tsq_div = erf_div_rem::<C, Builder>(api, logup_ctx, a5_tsq, scale_var, se, qb)?;
             let pos_inner2 = api.add(a3_var, a5_tsq_div);
 
             let pi2_tsq = api.mul(pos_inner2, t_sq_div);
-            let pi2_tsq_div = erf_div_rem::<C, Builder>(api, logup_ctx, pi2_tsq, scale_var, se)?;
+            let pi2_tsq_div =
+                erf_div_rem::<C, Builder>(api, logup_ctx, pi2_tsq, scale_var, se, qb)?;
             let pos_inner1 = api.add(a1_var, pi2_tsq_div);
 
             let pos_t = api.mul(t, pos_inner1);
-            let pos_val = erf_div_rem::<C, Builder>(api, logup_ctx, pos_t, scale_var, se)?;
+            let pos_val = erf_div_rem::<C, Builder>(api, logup_ctx, pos_t, scale_var, se, qb)?;
 
             let a4_tsq = api.mul(abs_a4_var, t_sq_div);
-            let a4_tsq_div = erf_div_rem::<C, Builder>(api, logup_ctx, a4_tsq, scale_var, se)?;
+            let a4_tsq_div = erf_div_rem::<C, Builder>(api, logup_ctx, a4_tsq, scale_var, se, qb)?;
             let neg_inner = api.add(abs_a2_var, a4_tsq_div);
 
             let neg_tsq = api.mul(neg_inner, t_sq_div);
-            let neg_val = erf_div_rem::<C, Builder>(api, logup_ctx, neg_tsq, scale_var, se)?;
+            let neg_val = erf_div_rem::<C, Builder>(api, logup_ctx, neg_tsq, scale_var, se, qb)?;
 
             let abs_x_sq = api.mul(abs_x, abs_x);
-            let x_sq = erf_div_rem::<C, Builder>(api, logup_ctx, abs_x_sq, scale_var, se)?;
+            let x_sq = erf_div_rem::<C, Builder>(api, logup_ctx, abs_x_sq, scale_var, se, qb)?;
             let neg_x_sq = api.sub(zero_var, x_sq);
             let exp_neg_x_sq = decomposed.verify_exp::<C, Builder>(api, logup_ctx, neg_x_sq)?;
 
             let pos_exp_prod = api.mul(pos_val, exp_neg_x_sq);
-            let pos_exp = erf_div_rem::<C, Builder>(api, logup_ctx, pos_exp_prod, scale_var, se)?;
+            let pos_exp =
+                erf_div_rem::<C, Builder>(api, logup_ctx, pos_exp_prod, scale_var, se, qb)?;
 
             let neg_exp_prod = api.mul(neg_val, exp_neg_x_sq);
-            let neg_exp = erf_div_rem::<C, Builder>(api, logup_ctx, neg_exp_prod, scale_var, se)?;
+            let neg_exp =
+                erf_div_rem::<C, Builder>(api, logup_ctx, neg_exp_prod, scale_var, se, qb)?;
 
             let erf_abs = api.sub(scale_var, pos_exp);
             let erf_abs = api.add(erf_abs, neg_exp);
@@ -178,10 +184,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ErfLayer {
             let erf_signed = api.mul(sign, erf_abs);
 
             let diff = api.sub(y, erf_signed);
-            let shifted = api.add(diff, cross_tol_var);
-            logup_ctx.range_check::<C, Builder>(api, shifted, cross_tol_bits)?;
-            let upper = api.sub(two_cross_tol_var, shifted);
-            logup_ctx.range_check::<C, Builder>(api, upper, cross_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, diff, cross_tolerance)?;
 
             let y_plus_scale = api.add(y, scale_var);
             logup_ctx.range_check::<C, Builder>(api, y_plus_scale, self.n_bits + 1)?;

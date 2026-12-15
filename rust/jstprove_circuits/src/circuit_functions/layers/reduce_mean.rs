@@ -7,7 +7,7 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 
 use crate::circuit_functions::{
     CircuitError,
-    gadgets::LogupRangeCheckContext,
+    gadgets::{LogupRangeCheckContext, euclidean_division::div_signed_by_constant},
     layers::{
         LayerError, LayerKind,
         layer_ops::LayerOp,
@@ -71,15 +71,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ReduceMeanLayer {
         let n = self.lane_size;
         let total_out: usize = self.output_shape.iter().product();
 
-        let n_const = api.constant(CircuitField::<C>::from_u256(U256::from(n as u64)));
-        let half_n = n / 2;
-        let half_n_const = api.constant(CircuitField::<C>::from_u256(U256::from(half_n as u64)));
-        let remainder_bits = n.next_power_of_two().trailing_zeros() as usize;
-        let remainder_bits = remainder_bits.max(1);
-
-        let n_bits_u32 = u32::try_from(self.n_bits).unwrap_or(u32::MAX);
-        let offset = U256::from(1u64) << (n_bits_u32 - 1);
-        let offset_var = api.constant(CircuitField::<C>::from_u256(offset));
+        let half_n_const = api.constant(CircuitField::<C>::from_u256(U256::from((n / 2) as u64)));
 
         let mut out_storage: Vec<Variable> = Vec::with_capacity(total_out);
 
@@ -104,39 +96,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ReduceMeanLayer {
             };
 
             let biased_sum = api.add(sum, half_n_const);
-            let mean_q = api.unconstrained_int_div(biased_sum, n_const);
-            let remainder = api.unconstrained_mod(biased_sum, n_const);
-
-            let rhs = api.mul(n_const, mean_q);
-            let rhs = api.add(rhs, remainder);
-            api.assert_is_equal(biased_sum, rhs);
-
-            logup_ctx
-                .range_check::<C, Builder>(api, remainder, remainder_bits)
-                .map_err(|e| LayerError::Other {
-                    layer: LayerKind::ReduceMean,
-                    msg: format!("remainder range check: {e}"),
-                })?;
-
-            if !n.is_power_of_two() {
-                let n_minus_one =
-                    api.constant(CircuitField::<C>::from_u256(U256::from(n as u64 - 1)));
-                let upper = api.sub(n_minus_one, remainder);
-                logup_ctx
-                    .range_check::<C, Builder>(api, upper, remainder_bits)
-                    .map_err(|e| LayerError::Other {
-                        layer: LayerKind::ReduceMean,
-                        msg: format!("remainder upper bound: {e}"),
-                    })?;
-            }
-
-            let mean_shifted = api.add(mean_q, offset_var);
-            logup_ctx
-                .range_check::<C, Builder>(api, mean_shifted, self.n_bits)
-                .map_err(|e| LayerError::Other {
-                    layer: LayerKind::ReduceMean,
-                    msg: format!("mean output range check: {e}"),
-                })?;
+            let mean_q = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                biased_sum,
+                n as u64,
+                self.n_bits,
+            )?;
 
             out_storage.push(mean_q);
         }

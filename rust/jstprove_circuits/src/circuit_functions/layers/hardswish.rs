@@ -54,17 +54,13 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for HardSwishLayer {
             ShiftRangeContext::new::<C, Builder>(api, LayerKind::HardSwish, clip_shift_exponent)?;
 
         let cross_tolerance = 6u64 * alpha;
-        let cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(cross_tolerance)));
-        let two_cross_tol_var = api.constant(CircuitField::<C>::from_u256(U256::from(
-            2 * cross_tolerance,
-        )));
-        let cross_tol_bits = (2 * cross_tolerance).next_power_of_two().trailing_zeros() as usize;
 
         let mut out_storage: Vec<Variable> = Vec::with_capacity(x_input.len());
 
         for &x in x_input {
             let hint_out = api.new_hint(HARDSWISH_HINT_KEY, &[x, scale_var], 1);
             let y = hint_out[0];
+            logup_ctx.range_check_signed::<C, Builder>(api, y, self.n_bits)?;
 
             let x_plus_3 = api.add(x, three_alpha_var);
             let clipped = constrained_clip(
@@ -81,10 +77,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for HardSwishLayer {
             let six_y_alpha = api.mul(six_y_alpha, scale_var);
 
             let diff = api.sub(six_y_alpha, product);
-            let shifted = api.add(diff, cross_tol_var);
-            logup_ctx.range_check::<C, Builder>(api, shifted, cross_tol_bits)?;
-            let upper = api.sub(two_cross_tol_var, shifted);
-            logup_ctx.range_check::<C, Builder>(api, upper, cross_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, diff, cross_tolerance)?;
 
             out_storage.push(y);
         }

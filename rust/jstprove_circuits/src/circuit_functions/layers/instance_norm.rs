@@ -119,20 +119,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for InstanceNormLayer {
         let n_alpha_sq = api.constant(CircuitField::<C>::from_u256(U256::from(
             lane_size as u64 * self.scaling * self.scaling,
         )));
-        let norm_var_tolerance = api.constant(CircuitField::<C>::from_u256(U256::from(
-            lane_size as u64 * self.scaling,
-        )));
-        let norm_var_tol_bits = (2 * lane_size as u64 * self.scaling)
-            .next_power_of_two()
-            .trailing_zeros() as usize;
-
-        let mean_tolerance =
-            api.constant(CircuitField::<C>::from_u256(U256::from(lane_size as u64)));
-        let mean_tol_bits = (2 * lane_size + 1).next_power_of_two().trailing_zeros() as usize;
-
-        let per_elem_tolerance = api.constant(CircuitField::<C>::from_u256(U256::from(3u64)));
-        let per_elem_tol_bits: usize = 3;
-
+        let norm_var_tol_native = lane_size as u64 * self.scaling;
         let flat_input: Vec<Variable> = x_input
             .as_slice()
             .ok_or_else(|| LayerError::InvalidShape {
@@ -174,8 +161,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for InstanceNormLayer {
                 }
                 let n_times_mean = api.mul(n_const, mean_q);
                 let mean_diff = api.sub(input_sum, n_times_mean);
-                let mean_shifted = api.add(mean_diff, mean_tolerance);
-                logup_ctx.range_check::<C, Builder>(api, mean_shifted, mean_tol_bits)?;
+                logup_ctx.range_check_window::<C, Builder>(api, mean_diff, lane_size as u64)?;
 
                 let mut norm_sq_sum = zero_var;
 
@@ -207,13 +193,11 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for InstanceNormLayer {
                     let term = api.mul(norm_q, gamma_var);
                     let rhs = api.add(term, beta_var);
                     let elem_diff = api.sub(lhs, rhs);
-                    let elem_shifted = api.add(elem_diff, per_elem_tolerance);
-                    logup_ctx.range_check::<C, Builder>(api, elem_shifted, per_elem_tol_bits)?;
+                    logup_ctx.range_check_window::<C, Builder>(api, elem_diff, 3)?;
                 }
 
                 let var_diff = api.sub(norm_sq_sum, n_alpha_sq);
-                let var_shifted = api.add(var_diff, norm_var_tolerance);
-                logup_ctx.range_check::<C, Builder>(api, var_shifted, norm_var_tol_bits)?;
+                logup_ctx.range_check_window::<C, Builder>(api, var_diff, norm_var_tol_native)?;
 
                 flat_output.extend_from_slice(y_vars);
             }

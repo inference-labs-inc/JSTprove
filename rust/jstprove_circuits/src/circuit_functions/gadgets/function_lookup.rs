@@ -93,6 +93,7 @@ pub struct DecomposedExpLookup {
     low_table: FunctionLookupTable,
     chunk_bits: usize,
     scale_bits: usize,
+    output_bits: usize,
     half_var: Variable,
     chunk_var: Variable,
     scale_var: Variable,
@@ -100,11 +101,15 @@ pub struct DecomposedExpLookup {
 }
 
 impl DecomposedExpLookup {
+    /// # Panics
+    ///
+    /// Panics if `scale` is not a power of two.
     #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
     pub fn build<C: Config, B: RootAPI<C>>(
         api: &mut B,
         total_bits: usize,
         scale: u64,
+        multiplier_bits: usize,
         compute_exp: impl Fn(i64, u64) -> i64 + Copy,
     ) -> Self {
         let chunk_bits = total_bits / 2;
@@ -130,13 +135,26 @@ impl DecomposedExpLookup {
             1u64 << (high_bits - 1),
         )));
 
-        let scale_bits = 64 - scale.leading_zeros() as usize;
+        assert!(
+            scale.is_power_of_two(),
+            "DecomposedExpLookup: scale {scale} must be a power of two"
+        );
+        let scale_bits = scale.trailing_zeros() as usize;
+        let high_max = compute_exp(((1i64 << (high_bits - 1)) - 1).saturating_mul(chunk), scale);
+        let low_max = compute_exp(chunk - 1, scale);
+        let y_max = (u128::from(high_max.unsigned_abs()) * u128::from(low_max.unsigned_abs()))
+            >> scale_bits;
+        let field_bits = (U256::BITS - 1 - CircuitField::<C>::MODULUS.leading_zeros()) as usize;
+        let output_bits = ((u128::BITS - y_max.leading_zeros()) as usize)
+            .max(1)
+            .min(field_bits - multiplier_bits.max(scale_bits + 1) - 3);
 
         Self {
             high_table,
             low_table,
             chunk_bits,
             scale_bits,
+            output_bits,
             half_var,
             chunk_var,
             scale_var,
@@ -183,6 +201,7 @@ impl DecomposedExpLookup {
         let y_recon = api.add(y_recon, remainder);
         api.assert_is_equal(y_recon, product);
         logup_ctx.range_check::<C, B>(api, remainder, self.scale_bits)?;
+        logup_ctx.range_check::<C, B>(api, y, self.output_bits)?;
 
         Ok(y)
     }

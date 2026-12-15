@@ -137,21 +137,6 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
             lane_size as u64 * self.scaling * self.scaling,
         )));
         let norm_var_tol_native = lane_size as u64 * self.scaling * self.scaling;
-        let norm_var_tolerance = api.constant(CircuitField::<C>::from_u256(U256::from(
-            norm_var_tol_native,
-        )));
-        let norm_var_tol_bits = (2 * norm_var_tol_native)
-            .next_power_of_two()
-            .trailing_zeros() as usize;
-
-        let mean_tolerance =
-            api.constant(CircuitField::<C>::from_u256(U256::from(lane_size as u64)));
-        let mean_tol_bits = (2 * lane_size + 1).next_power_of_two().trailing_zeros() as usize;
-
-        // `per_elem_tolerance_val = scaling + 2 * max|γ_q| + 4`, computed with
-        // checked arithmetic: on overflow or if the value would push
-        // `next_power_of_two` out of range, fail the build rather than
-        // silently saturating into a panic or an unsound bound.
         let per_elem_tolerance_val: u64 = self
             .max_abs_gamma
             .checked_mul(2)
@@ -164,35 +149,6 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
                     self.scaling, self.max_abs_gamma
                 ),
             })?;
-        let per_elem_tol_upper: u64 = per_elem_tolerance_val
-            .checked_mul(2)
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| LayerError::Other {
-                layer: LayerKind::LayerNormalization,
-                msg: format!(
-                    "per-element tolerance bit-width overflow: tol={per_elem_tolerance_val}"
-                ),
-            })?;
-        // `u64::next_power_of_two` panics when the input exceeds `2^63`.
-        if per_elem_tol_upper > (1u64 << 63) {
-            return Err(LayerError::Other {
-                layer: LayerKind::LayerNormalization,
-                msg: format!(
-                    "per-element tolerance bit-width exceeds 63 bits: tol={per_elem_tolerance_val}"
-                ),
-            }
-            .into());
-        }
-        let per_elem_tolerance = api.constant(CircuitField::<C>::from_u256(U256::from(
-            per_elem_tolerance_val,
-        )));
-        // Range-check bit widths computed via `next_power_of_two` round up to a
-        // power-of-two width `b`, so `range_check(shifted, b)` only enforces
-        // `shifted < 2^b`, leaving the effective upper bound on the signed
-        // residual as `2^b - 1 - tol` rather than `tol`. Mirror each such check
-        // with `range_check(tol - diff, b)` to tighten both sides to |diff| ≤ tol.
-        let per_elem_tol_bits: usize =
-            per_elem_tol_upper.next_power_of_two().trailing_zeros() as usize;
 
         let norm_div_shift_exponent: usize = 2usize
             .saturating_mul(n_bits)
@@ -240,8 +196,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
             }
             let n_times_mean = api.mul(n_const, mean_q);
             let mean_diff = api.sub(input_sum, n_times_mean);
-            let mean_shifted = api.add(mean_diff, mean_tolerance);
-            logup_ctx.range_check::<C, Builder>(api, mean_shifted, mean_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, mean_diff, lane_size as u64)?;
 
             let mean_abs_shifted = api.add(mean_q, mean_signed_offset_const);
             logup_ctx.range_check::<C, Builder>(api, mean_abs_shifted, mean_abs_bits)?;
@@ -283,15 +238,15 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LayerNormLayer {
                 let term = api.mul(norm_q, gamma_vars[i]);
                 let rhs = api.add(term, beta_vars[i]);
                 let elem_diff = api.sub(lhs, rhs);
-                let elem_shifted = api.add(elem_diff, per_elem_tolerance);
-                logup_ctx.range_check::<C, Builder>(api, elem_shifted, per_elem_tol_bits)?;
-                let elem_mirrored = api.sub(per_elem_tolerance, elem_diff);
-                logup_ctx.range_check::<C, Builder>(api, elem_mirrored, per_elem_tol_bits)?;
+                logup_ctx.range_check_window::<C, Builder>(
+                    api,
+                    elem_diff,
+                    per_elem_tolerance_val,
+                )?;
             }
 
             let var_diff = api.sub(norm_sq_sum, n_alpha_sq);
-            let var_shifted = api.add(var_diff, norm_var_tolerance);
-            logup_ctx.range_check::<C, Builder>(api, var_shifted, norm_var_tol_bits)?;
+            logup_ctx.range_check_window::<C, Builder>(api, var_diff, norm_var_tol_native)?;
 
             flat_output.extend_from_slice(y_vars);
         }
