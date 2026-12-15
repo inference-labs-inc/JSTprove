@@ -44,6 +44,11 @@ fn erf_div_rem<C: Config, B: RootAPI<C>>(
     rem_bits: usize,
     quotient_bits: usize,
 ) -> Result<Variable, CircuitError> {
+    if pow2_u256(2 * quotient_bits)? > CircuitField::<C>::MODULUS {
+        return Err(CircuitError::Other(format!(
+            "erf_div_rem: {quotient_bits} quotient bits do not fit the field"
+        )));
+    }
     let shift = api.constant(CircuitField::<C>::from_u256(pow2_u256(quotient_bits - 1)?));
     let den_shift = api.mul(den, shift);
     let shifted = api.add(num, den_shift);

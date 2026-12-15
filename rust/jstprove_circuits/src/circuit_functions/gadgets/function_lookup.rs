@@ -94,6 +94,8 @@ pub struct DecomposedExpLookup {
     chunk_bits: usize,
     scale_bits: usize,
     output_bits: usize,
+    high_bits: usize,
+    high_limit_var: Option<Variable>,
     half_var: Variable,
     chunk_var: Variable,
     scale_var: Variable,
@@ -103,7 +105,7 @@ pub struct DecomposedExpLookup {
 impl DecomposedExpLookup {
     /// # Panics
     ///
-    /// Panics if `scale` is not a power of two.
+    /// Panics if `scale` is not a power of two or no table row fits the field.
     #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
     pub fn build<C: Config, B: RootAPI<C>>(
         api: &mut B,
@@ -140,14 +142,26 @@ impl DecomposedExpLookup {
             "DecomposedExpLookup: scale {scale} must be a power of two"
         );
         let scale_bits = scale.trailing_zeros() as usize;
-        let high_max = compute_exp(((1i64 << (high_bits - 1)) - 1).saturating_mul(chunk), scale);
-        let low_max = compute_exp(chunk - 1, scale);
-        let y_max = (u128::from(high_max.unsigned_abs()) * u128::from(low_max.unsigned_abs()))
-            >> scale_bits;
         let field_bits = (U256::BITS - 1 - CircuitField::<C>::MODULUS.leading_zeros()) as usize;
-        let output_bits = ((u128::BITS - y_max.leading_zeros()) as usize)
-            .max(1)
-            .min(field_bits - multiplier_bits.max(scale_bits + 1) - 3);
+        let cap_bits = field_bits - multiplier_bits.max(scale_bits + 1) - 3;
+        let low_max = u128::from(compute_exp(chunk - 1, scale).unsigned_abs());
+        let high_half = 1i64 << (high_bits - 1);
+        let output_at = |x_high: i64| -> Option<u128> {
+            let high = compute_exp(x_high.saturating_mul(chunk), scale);
+            let output = (u128::from(high.unsigned_abs()) * low_max) >> scale_bits;
+            let fits = cap_bits >= u128::BITS as usize || output >> cap_bits == 0;
+            (high < i64::MAX && fits).then_some(output)
+        };
+        let (high_limit, y_max) = (-high_half..high_half)
+            .rev()
+            .find_map(|x_high| output_at(x_high).map(|output| (x_high, output)))
+            .expect("DecomposedExpLookup: no table row fits the field");
+        let output_bits = ((u128::BITS - y_max.leading_zeros()) as usize).max(1);
+        let high_limit_var = (high_limit < high_half - 1).then(|| {
+            api.constant(CircuitField::<C>::from_u256(U256::from(
+                (high_limit + high_half).unsigned_abs(),
+            )))
+        });
 
         Self {
             high_table,
@@ -155,6 +169,8 @@ impl DecomposedExpLookup {
             chunk_bits,
             scale_bits,
             output_bits,
+            high_bits,
+            high_limit_var,
             half_var,
             chunk_var,
             scale_var,
@@ -180,6 +196,11 @@ impl DecomposedExpLookup {
         api.assert_is_equal(recon, x_shifted);
 
         logup_ctx.range_check::<C, B>(api, x_low, self.chunk_bits)?;
+
+        if let Some(limit) = self.high_limit_var {
+            let headroom = api.sub(limit, x_high_u);
+            logup_ctx.range_check::<C, B>(api, headroom, self.high_bits)?;
+        }
 
         let x_high = api.sub(x_high_u, self.high_offset_var);
 

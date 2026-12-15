@@ -294,8 +294,8 @@ impl LogupRangeCheckContext {
 
     /// # Errors
     ///
-    /// Returns `CircuitError` if `2 * tolerance` overflows `u64` or a range
-    /// check fails to register.
+    /// Returns `CircuitError` if `2 * tolerance` overflows `u64`, the window does
+    /// not fit the field, or a range check fails to register.
     pub fn range_check_window<C: Config, B: RootAPI<C>>(
         &mut self,
         api: &mut B,
@@ -310,6 +310,11 @@ impl LogupRangeCheckContext {
             return Ok(());
         }
         let bits = (u64::BITS - span.leading_zeros()) as usize;
+        if pow2_u256(bits + 1)? > CircuitField::<C>::MODULUS {
+            return Err(CircuitError::Other(format!(
+                "range_check_window: tolerance {tolerance} is too large for the field"
+            )));
+        }
         let tolerance_var = api.constant(CircuitField::<C>::from_u256(U256::from(tolerance)));
         let lower = api.add(diff, tolerance_var);
         self.range_check::<C, B>(api, lower, bits)?;

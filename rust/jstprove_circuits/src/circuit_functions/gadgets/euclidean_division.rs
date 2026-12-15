@@ -230,7 +230,7 @@ pub fn div_pos_integer_constant<C: Config, Builder: RootAPI<C>>(
 /// # Errors
 ///
 /// Returns [`CircuitError`] if `divisor_val` is zero or exceeds `u32`, if
-/// `quotient_bits` is zero, or if a `LogUp` range check fails to register.
+/// `quotient_bits` is zero, if the quotient range does not fit the field, or if a `LogUp` range check fails to register.
 pub fn div_signed_by_constant<C: Config, Builder: RootAPI<C>>(
     api: &mut Builder,
     logup_ctx: &mut LogupRangeCheckContext,
@@ -257,13 +257,19 @@ pub fn div_signed_by_constant<C: Config, Builder: RootAPI<C>>(
     }
     let shift_exponent = quotient_bits - 1;
     let shift_u256 = pow2_u256(shift_exponent)?;
+    let divisor_u256 = ethnum::U256::from(divisor_val);
+    if pow2_u256(quotient_bits)?
+        .checked_mul(divisor_u256)
+        .and_then(|bound| bound.checked_add(divisor_u256))
+        .is_none_or(|bound| bound > CircuitField::<C>::MODULUS)
+    {
+        return Err(CircuitError::Other(format!(
+            "div_signed_by_constant: divisor {divisor_val} with {quotient_bits} quotient bits does not fit the field"
+        )));
+    }
     let shift = api.constant(CircuitField::<C>::from_u256(shift_u256));
-    let divisor = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(
-        divisor_val,
-    )));
-    let divisor_by_shift = api.constant(CircuitField::<C>::from_u256(
-        shift_u256 * ethnum::U256::from(divisor_val),
-    ));
+    let divisor = api.constant(CircuitField::<C>::from_u256(divisor_u256));
+    let divisor_by_shift = api.constant(CircuitField::<C>::from_u256(shift_u256 * divisor_u256));
     Ok(div_pos_integer_constant::<C, Builder>(
         api,
         logup_ctx,
