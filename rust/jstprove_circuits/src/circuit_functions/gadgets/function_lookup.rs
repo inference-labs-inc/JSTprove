@@ -15,6 +15,32 @@ pub fn function_lookup_bits(scale_exponent: u32) -> usize {
 }
 
 #[must_use]
+pub fn decomposed_exp_is_monotone(
+    total_bits: usize,
+    scale: u64,
+    compute_exp: impl Fn(i64, u64) -> i64,
+) -> bool {
+    let chunk_bits = total_bits / 2;
+    let high_half = 1i64 << (total_bits - chunk_bits - 1);
+    let lows: Vec<u128> = (0..1i64 << chunk_bits)
+        .map(|x_low| u128::from(compute_exp(x_low, scale).unsigned_abs()))
+        .collect();
+    let mut previous = 0u128;
+    (-high_half..high_half)
+        .map(|x_high| compute_exp(x_high << chunk_bits, scale))
+        .take_while(|&high| high < i64::MAX)
+        .all(|high| {
+            let high = u128::from(high.unsigned_abs());
+            lows.iter().all(|&low| {
+                let value = high * low / u128::from(scale);
+                let ordered = value >= previous;
+                previous = value;
+                ordered
+            })
+        })
+}
+
+#[must_use]
 pub fn decomposed_exp_value(
     x: i64,
     total_bits: usize,

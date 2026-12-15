@@ -1,5 +1,3 @@
-use std::num::TryFromIntError;
-
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
@@ -18,35 +16,38 @@ pub struct LayerNormLane {
 }
 
 #[must_use]
-pub fn squared_norm_budget_used(deviations: &[i128], inv_std: i128, scale: i128) -> i128 {
-    let squares: i128 = deviations
-        .iter()
-        .map(|&dev| (dev * inv_std).div_euclid(scale).pow(2))
-        .sum();
-    let epsilon_term = (inv_std * inv_std).div_euclid(i128::from(EPSILON_INVERSE));
-    squares + epsilon_term * deviations.len() as i128
+pub fn squared_norm_budget_used(deviations: &[i128], inv_std: i128, scale: i128) -> Option<i128> {
+    let squares = deviations.iter().try_fold(0i128, |total, &dev| {
+        let norm = dev.checked_mul(inv_std)?.div_euclid(scale);
+        total.checked_add(norm.checked_mul(norm)?)
+    })?;
+    let epsilon_term = inv_std
+        .checked_mul(inv_std)?
+        .div_euclid(i128::from(EPSILON_INVERSE));
+    let lane = i128::try_from(deviations.len()).ok()?;
+    squares.checked_add(epsilon_term.checked_mul(lane)?)
 }
 
-/// # Errors
-/// Returns [`TryFromIntError`] if a result does not fit `i64`.
+#[must_use]
 pub fn compute_layer_norm_lane(
     xs: &[i64],
     gammas: &[i64],
     betas: &[i64],
     scale: u64,
-) -> Result<LayerNormLane, TryFromIntError> {
-    let n = xs.len() as i128;
+) -> Option<LayerNormLane> {
+    let n = i128::try_from(xs.len()).ok()?;
     let scale_wide = i128::from(scale);
     let sum: i128 = xs.iter().map(|&x| i128::from(x)).sum();
     let mean = round_half_up_div(sum, n);
     let deviations: Vec<i128> = xs.iter().map(|&x| i128::from(x) - mean).collect();
-    let budget = n * scale_wide * scale_wide;
+    let budget = n.checked_mul(scale_wide)?.checked_mul(scale_wide)?;
 
     let scale_bits = (u64::BITS - scale.leading_zeros()) as usize - 1;
-    let (mut low, mut high) = (0i128, (1i128 << (scale_bits + INV_STD_EXTRA_BITS)) - 2);
+    let search_limit = 1i128.checked_shl(u32::try_from(scale_bits + INV_STD_EXTRA_BITS).ok()?)?;
+    let (mut low, mut high) = (0i128, search_limit - 2);
     while low < high {
         let mid = low + (high - low + 1) / 2;
-        if squared_norm_budget_used(&deviations, mid, scale_wide) <= budget {
+        if squared_norm_budget_used(&deviations, mid, scale_wide)? <= budget {
             low = mid;
         } else {
             high = mid - 1;
@@ -57,18 +58,18 @@ pub fn compute_layer_norm_lane(
         .iter()
         .zip(gammas.iter().zip(betas))
         .map(|(&dev, (&gamma, &beta))| {
-            let norm = (dev * low).div_euclid(scale_wide);
-            i64::try_from(round_half_up_div(
-                norm * i128::from(gamma) + i128::from(beta),
-                scale_wide,
-            ))
+            let norm = dev.checked_mul(low)?.div_euclid(scale_wide);
+            let affine = norm
+                .checked_mul(i128::from(gamma))?
+                .checked_add(i128::from(beta))?;
+            i64::try_from(round_half_up_div(affine, scale_wide)).ok()
         })
-        .collect::<Result<Vec<i64>, _>>()?;
+        .collect::<Option<Vec<i64>>>()?;
 
-    Ok(LayerNormLane {
+    Some(LayerNormLane {
         outputs,
-        mean: i64::try_from(mean)?,
-        inv_std: i64::try_from(low)?,
+        mean: i64::try_from(mean).ok()?,
+        inv_std: i64::try_from(low).ok()?,
     })
 }
 
@@ -108,7 +109,9 @@ pub fn layer_norm_verified_hint<F: FieldArith>(
         &decode(&inputs[2 * n..3 * n]),
         scale,
     )
-    .map_err(|e| Error::UserError(format!("layer_norm_verified_hint: {e}")))?;
+    .ok_or_else(|| {
+        Error::UserError("layer_norm_verified_hint: lane arithmetic does not fit 128 bits".into())
+    })?;
 
     for (slot, &y) in outputs.iter_mut().zip(&lane.outputs) {
         *slot = i64_to_field(y);
@@ -149,8 +152,8 @@ mod tests {
         let scale = i128::from(SCALE);
         let budget = 5 * scale * scale;
         let inv_std = i128::from(lane.inv_std);
-        assert!(squared_norm_budget_used(&deviations, inv_std, scale) <= budget);
-        assert!(squared_norm_budget_used(&deviations, inv_std + 1, scale) > budget);
+        assert!(squared_norm_budget_used(&deviations, inv_std, scale).unwrap() <= budget);
+        assert!(squared_norm_budget_used(&deviations, inv_std + 1, scale).unwrap() > budget);
     }
 
     #[test]
@@ -205,6 +208,11 @@ mod tests {
         assert_eq!(decoded[..3], lane.outputs[..]);
         assert_eq!(decoded[3], lane.mean);
         assert_eq!(decoded[4], lane.inv_std);
+    }
+
+    #[test]
+    fn oversized_scale_is_refused() {
+        assert!(compute_layer_norm_lane(&[1, -1], &[1, 1], &[0, 0], 1 << 62).is_none());
     }
 
     #[test]

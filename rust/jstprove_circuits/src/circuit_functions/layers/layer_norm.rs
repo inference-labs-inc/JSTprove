@@ -37,6 +37,7 @@ pub struct LayerNormLayer {
 struct LaneWidths {
     budget: U256,
     budget_bits: usize,
+    mean_bits: usize,
     inv_std_bits: usize,
     norm_bits: usize,
     norm_next_bits: usize,
@@ -99,6 +100,7 @@ impl LaneWidths {
         Ok(Self {
             budget,
             budget_bits,
+            mean_bits: bit_len(lane * U256::from(2u64)),
             inv_std_bits,
             norm_bits,
             norm_next_bits,
@@ -128,6 +130,9 @@ impl LayerNormLayer {
         let one_var = api.constant(CircuitField::<C>::from_u256(U256::ONE));
         let two_var = api.constant(CircuitField::<C>::from_u256(U256::from(2u64)));
         let budget_var = api.constant(CircuitField::<C>::from_u256(widths.budget));
+        let half_scale_var =
+            api.constant(CircuitField::<C>::from_u256(U256::from(self.scaling / 2)));
+        let scale_bits = self.scale_exponent as usize;
 
         logup_ctx.range_check::<C, Builder>(api, inv_std_q, widths.inv_std_bits)?;
         let inv_std_next = api.add(inv_std_q, one_var);
@@ -140,7 +145,11 @@ impl LayerNormLayer {
         let n_times_mean = api.mul(n_const, mean_q);
         let mean_diff = api.sub(input_sum, n_times_mean);
         let twice_mean_diff = api.mul(mean_diff, two_var);
-        logup_ctx.range_check_window::<C, Builder>(api, twice_mean_diff, lane_size as u64)?;
+        let mean_low = api.add(twice_mean_diff, n_const);
+        logup_ctx.range_check::<C, Builder>(api, mean_low, widths.mean_bits)?;
+        let mean_high = api.sub(n_const, twice_mean_diff);
+        let mean_high = api.sub(mean_high, one_var);
+        logup_ctx.range_check::<C, Builder>(api, mean_high, widths.mean_bits)?;
         logup_ctx.range_check_signed::<C, Builder>(api, mean_q, self.n_bits + 1)?;
 
         let mut used = zero_var;
@@ -176,7 +185,15 @@ impl LayerNormLayer {
             let term = api.mul(norm_q, gamma_vars[i]);
             let rhs = api.add(term, beta_vars[i]);
             let elem_diff = api.sub(lhs, rhs);
-            logup_ctx.range_check_window::<C, Builder>(api, elem_diff, self.scaling / 2)?;
+            if self.scale_exponent == 0 {
+                api.assert_is_zero(elem_diff);
+            } else {
+                let affine_low = api.add(elem_diff, half_scale_var);
+                let affine_low = api.sub(affine_low, one_var);
+                logup_ctx.range_check::<C, Builder>(api, affine_low, scale_bits)?;
+                let affine_high = api.sub(half_scale_var, elem_diff);
+                logup_ctx.range_check::<C, Builder>(api, affine_high, scale_bits)?;
+            }
         }
 
         for (inv_std, total) in [(inv_std_q, &mut used), (inv_std_next, &mut used_next)] {
@@ -468,9 +485,18 @@ mod tests {
     const INPUTS: [i64; 4] = [-131_072, 0, 65_536, 262_144];
 
     fn run_lane(inputs: &[i64], adjust: impl Fn(&mut Vec<i64>, &mut i64, &mut i64)) {
+        run_lane_with(inputs, SCALE as i64, 0, adjust);
+    }
+
+    fn run_lane_with(
+        inputs: &[i64],
+        gamma_value: i64,
+        beta_value: i64,
+        adjust: impl Fn(&mut Vec<i64>, &mut i64, &mut i64),
+    ) {
         let n = inputs.len();
-        let gamma = vec![SCALE as i64; n];
-        let beta = vec![0i64; n];
+        let gamma = vec![gamma_value; n];
+        let beta = vec![beta_value; n];
         let lane = compute_layer_norm_lane(inputs, &gamma, &beta, SCALE).unwrap();
         let (mut ys, mut mean, mut inv_std) = (lane.outputs, lane.mean, lane.inv_std);
         adjust(&mut ys, &mut mean, &mut inv_std);
@@ -484,7 +510,7 @@ mod tests {
                 n_bits: 29,
                 gamma: gamma.clone(),
                 beta: beta.clone(),
-                max_abs_gamma: SCALE,
+                max_abs_gamma: gamma_value.unsigned_abs(),
             };
             let widths = LaneWidths::new::<Cfg>(&layer, n).unwrap();
             let to_vars = |api: &mut Dbg, values: &[i64]| -> Vec<Variable> {
@@ -538,13 +564,42 @@ mod tests {
     #[test]
     #[should_panic]
     fn inv_std_one_unit_high_rejected() {
-        run_lane(&INPUTS, |_, _, inv_std| *inv_std += 1);
+        run_lane_with(&INPUTS, 0, 0, |_, _, inv_std| *inv_std += 1);
     }
 
     #[test]
     #[should_panic]
     fn inv_std_one_unit_low_rejected() {
-        run_lane(&INPUTS, |_, _, inv_std| *inv_std -= 1);
+        run_lane_with(&INPUTS, 0, 0, |_, _, inv_std| *inv_std -= 1);
+    }
+
+    #[test]
+    fn zero_gamma_lane_accepted() {
+        run_lane_with(&INPUTS, 0, 0, |_, _, _| {});
+    }
+
+    #[test]
+    fn half_up_mean_tie_accepted() {
+        run_lane(&[-1, 0], |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic]
+    fn lower_mean_at_tie_rejected() {
+        run_lane_with(&[-1, 0], 0, 0, |_, mean, _| *mean -= 1);
+    }
+
+    #[test]
+    fn half_up_output_tie_accepted() {
+        run_lane_with(&[700; 4], SCALE as i64, (SCALE / 2) as i64, |_, _, _| {});
+    }
+
+    #[test]
+    #[should_panic]
+    fn lower_output_at_tie_rejected() {
+        run_lane_with(&[700; 4], SCALE as i64, (SCALE / 2) as i64, |ys, _, _| {
+            ys[0] -= 1;
+        });
     }
 
     #[test]

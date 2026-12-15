@@ -8,7 +8,9 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 use crate::circuit_functions::{
     CircuitError,
     gadgets::{
-        DecomposedExpLookup, function_lookup_bits,
+        DecomposedExpLookup,
+        function_lookup::decomposed_exp_is_monotone,
+        function_lookup_bits,
         range_check::{LogupRangeCheckContext, pow2_u256},
     },
     hints::{exp::compute_exp_quantized, log::LOG_HINT_KEY},
@@ -163,6 +165,17 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LogLayer {
             .into());
         }
 
+        if !decomposed_exp_is_monotone(lookup_bits, scaling, compute_exp_quantized) {
+            return Err(LayerError::Other {
+                layer: LayerKind::Log,
+                msg: format!(
+                    "scale_exponent {}: the exp lookup is not monotone, so the log output is not unique",
+                    circuit_params.scale_exponent
+                ),
+            }
+            .into());
+        }
+
         Ok(Box::new(Self {
             inputs: layer.inputs.clone(),
             outputs: layer.outputs.clone(),
@@ -206,6 +219,19 @@ mod tests {
                 .unwrap();
             decomposed.finalize::<Cfg, Dbg>(api);
         });
+    }
+
+    #[test]
+    fn lookup_monotone_at_default_scale_only() {
+        let monotone = |exponent: u32| {
+            decomposed_exp_is_monotone(
+                function_lookup_bits(exponent),
+                1 << exponent,
+                compute_exp_quantized,
+            )
+        };
+        assert!(monotone(SCALE_EXPONENT));
+        assert!(!monotone(5));
     }
 
     #[test]
