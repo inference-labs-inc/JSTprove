@@ -1,6 +1,10 @@
 use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Variable};
 
-use crate::circuit_functions::{gadgets::LogupRangeCheckContext, utils::RescaleError};
+use crate::circuit_functions::{
+    CircuitError,
+    gadgets::{LogupRangeCheckContext, range_check::pow2_u256},
+    utils::RescaleError,
+};
 
 /// Performs division of a positive integer variable by a **power-of-two constant**
 /// inside the circuit, with range-checked quotient and remainder.
@@ -221,4 +225,113 @@ pub fn div_pos_integer_constant<C: Config, Builder: RootAPI<C>>(
 
     let quotient = api.sub(shifted_q, shift);
     Ok(quotient)
+}
+
+/// # Errors
+///
+/// Returns [`CircuitError`] if `divisor_val` is zero or exceeds `u32`, if
+/// `quotient_bits` is zero, or if a `LogUp` range check fails to register.
+pub fn div_signed_by_constant<C: Config, Builder: RootAPI<C>>(
+    api: &mut Builder,
+    logup_ctx: &mut LogupRangeCheckContext,
+    dividend: Variable,
+    divisor_val: u64,
+    quotient_bits: usize,
+) -> Result<Variable, CircuitError> {
+    if quotient_bits == 0 {
+        return Err(CircuitError::Other(
+            "div_signed_by_constant: quotient_bits must be positive".into(),
+        ));
+    }
+    let divisor_u32 = u32::try_from(divisor_val).map_err(|_| {
+        CircuitError::Other(format!(
+            "div_signed_by_constant: divisor {divisor_val} exceeds u32"
+        ))
+    })?;
+    if divisor_u32 == 0 {
+        return Err(RescaleError::InvalidDivisor { divisor_val: 0 }.into());
+    }
+    if divisor_u32 == 1 {
+        logup_ctx.range_check_signed::<C, Builder>(api, dividend, quotient_bits)?;
+        return Ok(dividend);
+    }
+    let shift_exponent = quotient_bits - 1;
+    let shift_u256 = pow2_u256(shift_exponent)?;
+    let shift = api.constant(CircuitField::<C>::from_u256(shift_u256));
+    let divisor = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(
+        divisor_val,
+    )));
+    let divisor_by_shift = api.constant(CircuitField::<C>::from_u256(
+        shift_u256 * ethnum::U256::from(divisor_val),
+    ));
+    Ok(div_pos_integer_constant::<C, Builder>(
+        api,
+        logup_ctx,
+        dividend,
+        divisor,
+        divisor_u32,
+        divisor_by_shift,
+        shift_exponent,
+        shift,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::div_signed_by_constant;
+    use crate::circuit_functions::gadgets::test_support::{
+        Cfg, Dbg, read_signed, run_gadget, signed,
+    };
+
+    fn divide(dividend: i64, divisor: u64, quotient_bits: usize) -> i64 {
+        run_gadget(|api, ctx| {
+            let d = signed(api, dividend);
+            let q = div_signed_by_constant::<Cfg, Dbg>(api, ctx, d, divisor, quotient_bits)
+                .expect("division registers");
+            read_signed(api, q)
+        })
+    }
+
+    #[test]
+    fn floors_signed_dividends() {
+        for (dividend, divisor) in [
+            (7, 3),
+            (-7, 3),
+            (-6, 3),
+            (-1, 3),
+            (0, 3),
+            (-700, 256),
+            (700, 256),
+            (-1, 1),
+            (5, 1),
+            (-2_500, 4),
+        ] {
+            let divisor_i64 = i64::try_from(divisor).expect("small divisor");
+            assert_eq!(
+                divide(dividend, divisor, 20),
+                dividend.div_euclid(divisor_i64),
+                "{dividend} / {divisor}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn identity_division_bounds_dividend() {
+        divide(1 << 20, 1, 20);
+    }
+
+    #[test]
+    #[should_panic]
+    fn quotient_outside_signed_range_rejected() {
+        divide(-(3 << 20), 3, 20);
+    }
+
+    #[test]
+    fn zero_divisor_refused() {
+        run_gadget(|api, ctx| {
+            let d = signed(api, 1);
+            assert!(div_signed_by_constant::<Cfg, Dbg>(api, ctx, d, 0, 20).is_err());
+        });
+    }
 }
