@@ -1,20 +1,80 @@
-use ethnum::U256;
+use std::num::TryFromIntError;
+
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
+use super::{field_to_i64, i64_to_field, round_half_up_div};
+
 pub const LAYER_NORM_VERIFIED_HINT_KEY: &str = "jstprove.layer_norm_verified_hint";
 
-const EPSILON: f64 = 1e-5;
+pub const EPSILON_INVERSE: u64 = 100_000;
+pub const INV_STD_EXTRA_BITS: usize = 9;
 
-#[allow(
-    clippy::similar_names,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct LayerNormLane {
+    pub outputs: Vec<i64>,
+    pub mean: i64,
+    pub inv_std: i64,
+}
+
+#[must_use]
+pub fn squared_norm_budget_used(deviations: &[i128], inv_std: i128, scale: i128) -> i128 {
+    let squares: i128 = deviations
+        .iter()
+        .map(|&dev| (dev * inv_std).div_euclid(scale).pow(2))
+        .sum();
+    let epsilon_term = (inv_std * inv_std).div_euclid(i128::from(EPSILON_INVERSE));
+    squares + epsilon_term * deviations.len() as i128
+}
+
 /// # Errors
-/// Returns `Error::UserError` on arity mismatch or zero scale.
+/// Returns [`TryFromIntError`] if a result does not fit `i64`.
+pub fn compute_layer_norm_lane(
+    xs: &[i64],
+    gammas: &[i64],
+    betas: &[i64],
+    scale: u64,
+) -> Result<LayerNormLane, TryFromIntError> {
+    let n = xs.len() as i128;
+    let scale_wide = i128::from(scale);
+    let sum: i128 = xs.iter().map(|&x| i128::from(x)).sum();
+    let mean = round_half_up_div(sum, n);
+    let deviations: Vec<i128> = xs.iter().map(|&x| i128::from(x) - mean).collect();
+    let budget = n * scale_wide * scale_wide;
+
+    let scale_bits = (u64::BITS - scale.leading_zeros()) as usize - 1;
+    let (mut low, mut high) = (0i128, (1i128 << (scale_bits + INV_STD_EXTRA_BITS)) - 2);
+    while low < high {
+        let mid = low + (high - low + 1) / 2;
+        if squared_norm_budget_used(&deviations, mid, scale_wide) <= budget {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    let outputs = deviations
+        .iter()
+        .zip(gammas.iter().zip(betas))
+        .map(|(&dev, (&gamma, &beta))| {
+            let norm = (dev * low).div_euclid(scale_wide);
+            i64::try_from(round_half_up_div(
+                norm * i128::from(gamma) + i128::from(beta),
+                scale_wide,
+            ))
+        })
+        .collect::<Result<Vec<i64>, _>>()?;
+
+    Ok(LayerNormLane {
+        outputs,
+        mean: i64::try_from(mean)?,
+        inv_std: i64::try_from(low)?,
+    })
+}
+
+/// # Errors
+/// Returns [`Error::UserError`] on arity mismatch or a scale that is not a
+/// power of two.
 pub fn layer_norm_verified_hint<F: FieldArith>(
     inputs: &[F],
     outputs: &mut [F],
@@ -34,162 +94,129 @@ pub fn layer_norm_verified_hint<F: FieldArith>(
         )));
     }
 
-    let p_half = F::MODULUS / 2;
-    let decode_i64 = |x: F| -> i64 {
-        let xu = x.to_u256();
-        if xu > p_half {
-            let neg_magnitude = F::MODULUS - xu;
-            let max_i64 = U256::from(i64::MAX as u64);
-            if neg_magnitude > max_i64 {
-                i64::MIN
-            } else {
-                -(neg_magnitude.as_u64() as i64)
-            }
-        } else {
-            let max_i64 = U256::from(i64::MAX as u64);
-            if xu > max_i64 {
-                i64::MAX
-            } else {
-                xu.as_u64() as i64
-            }
-        }
-    };
+    let scale = u64::try_from(inputs[3 * n].to_u256())
+        .ok()
+        .filter(|scale| scale.is_power_of_two())
+        .ok_or_else(|| {
+            Error::UserError("layer_norm_verified_hint: scale must be a power of two".to_string())
+        })?;
 
-    let encode_i64 = |v: i64| -> F {
-        if v >= 0 {
-            F::from_u256(U256::from(v as u64))
-        } else {
-            let mag = U256::from(v.unsigned_abs());
-            F::from_u256(F::MODULUS - mag)
-        }
-    };
+    let decode = |slice: &[F]| -> Vec<i64> { slice.iter().map(|&v| field_to_i64(v)).collect() };
+    let lane = compute_layer_norm_lane(
+        &decode(&inputs[..n]),
+        &decode(&inputs[n..2 * n]),
+        &decode(&inputs[2 * n..3 * n]),
+        scale,
+    )
+    .map_err(|e| Error::UserError(format!("layer_norm_verified_hint: {e}")))?;
 
-    let scale_u64 = inputs[3 * n].to_u256().as_u64();
-    if scale_u64 == 0 {
-        return Err(Error::UserError(
-            "layer_norm_verified_hint: scale is zero".to_string(),
-        ));
+    for (slot, &y) in outputs.iter_mut().zip(&lane.outputs) {
+        *slot = i64_to_field(y);
     }
-    let scale_f64 = scale_u64 as f64;
-    let scale_sq = scale_f64 * scale_f64;
-
-    let xs_f64: Vec<f64> = inputs[..n]
-        .iter()
-        .map(|&x| decode_i64(x) as f64 / scale_f64)
-        .collect();
-    let gammas_f64: Vec<f64> = inputs[n..2 * n]
-        .iter()
-        .map(|&g| decode_i64(g) as f64 / scale_f64)
-        .collect();
-    let betas_f64: Vec<f64> = inputs[2 * n..3 * n]
-        .iter()
-        .map(|&b| decode_i64(b) as f64 / scale_sq)
-        .collect();
-
-    let mean: f64 = xs_f64.iter().sum::<f64>() / n as f64;
-    let var: f64 = xs_f64.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n as f64;
-    let inv_std = 1.0 / (var + EPSILON).sqrt();
-
-    for i in 0..n {
-        let normalized = (xs_f64[i] - mean) * inv_std;
-        let y_f = normalized * gammas_f64[i] + betas_f64[i];
-        let y_scaled = y_f * scale_f64;
-        let y_q: i64 = if y_scaled >= i64::MAX as f64 {
-            i64::MAX
-        } else if y_scaled <= i64::MIN as f64 {
-            i64::MIN
-        } else {
-            y_scaled.round() as i64
-        };
-        outputs[i] = encode_i64(y_q);
-    }
-
-    let mean_q = (mean * scale_f64).round() as i64;
-    outputs[n] = encode_i64(mean_q);
-
-    let inv_std_q = (inv_std * scale_f64).round() as i64;
-    outputs[n + 1] = encode_i64(inv_std_q);
-
+    outputs[n] = i64_to_field(lane.mean);
+    outputs[n + 1] = i64_to_field(lane.inv_std);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethnum::U256;
     use expander_compiler::field::BN254Fr;
 
     type F = BN254Fr;
 
-    fn field(n: i64) -> F {
-        if n >= 0 {
-            F::from_u256(U256::from(n as u64))
-        } else {
-            let mag = U256::from(n.unsigned_abs());
-            F::from_u256(F::MODULUS - mag)
-        }
+    const SCALE: u64 = 1 << 18;
+
+    fn float_reference(xs: &[i64], scale: u64) -> Vec<f64> {
+        let s = scale as f64;
+        let real: Vec<f64> = xs.iter().map(|&x| x as f64 / s).collect();
+        let mean = real.iter().sum::<f64>() / real.len() as f64;
+        let var = real.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / real.len() as f64;
+        real.iter()
+            .map(|x| (x - mean) / (var + 1e-5).sqrt() * s)
+            .collect()
     }
 
-    fn decode_signed(o: &F) -> i64 {
-        let xu = o.to_u256();
-        let p_half = F::MODULUS / 2;
-        if xu > p_half {
-            let mag = (F::MODULUS - xu).as_u64();
-            -(mag as i64)
-        } else {
-            xu.as_u64() as i64
+    #[test]
+    fn inv_std_is_largest_value_within_budget() {
+        let xs = [-131_072i64, 0, 65_536, 262_144, -40_000];
+        let lane = compute_layer_norm_lane(&xs, &[SCALE as i64; 5], &[0; 5], SCALE).unwrap();
+        let deviations: Vec<i128> = xs
+            .iter()
+            .map(|&x| i128::from(x) - i128::from(lane.mean))
+            .collect();
+        let scale = i128::from(SCALE);
+        let budget = 5 * scale * scale;
+        let inv_std = i128::from(lane.inv_std);
+        assert!(squared_norm_budget_used(&deviations, inv_std, scale) <= budget);
+        assert!(squared_norm_budget_used(&deviations, inv_std + 1, scale) > budget);
+    }
+
+    #[test]
+    fn outputs_track_float_reference() {
+        let xs = [-131_072i64, 0, 65_536, 262_144, -40_000];
+        let lane = compute_layer_norm_lane(&xs, &[SCALE as i64; 5], &[0; 5], SCALE).unwrap();
+        for (y, expected) in lane.outputs.iter().zip(float_reference(&xs, SCALE)) {
+            assert!(
+                (*y as f64 - expected).abs() <= 8.0,
+                "got {y}, expected {expected}"
+            );
         }
     }
 
     #[test]
-    fn verified_hint_outputs_mean_and_inv_std() {
-        let scale: u64 = 1 << 18;
-        let s = scale as i64;
-        let n = 4;
-        let xs = [s, -s, 0, 2 * s];
-        let gammas = vec![s; n];
-        let betas = vec![0i64; n];
-
-        let mut inputs: Vec<F> = xs.iter().map(|&x| field(x)).collect();
-        inputs.extend(gammas.iter().map(|&g| field(g)));
-        inputs.extend(betas.iter().map(|&b| field(b)));
-        inputs.push(F::from_u256(U256::from(scale)));
-
-        let mut outputs = vec![F::zero(); n + 2];
-        layer_norm_verified_hint::<F>(&inputs, &mut outputs).unwrap();
-
-        let mean_q = decode_signed(&outputs[n]);
-        let expected_mean = (1.0 + (-1.0) + 0.0 + 2.0) / 4.0;
-        let expected_mean_q = (expected_mean * scale as f64).round() as i64;
-        assert!(
-            (mean_q - expected_mean_q).abs() <= 1,
-            "mean_q={mean_q}, expected≈{expected_mean_q}"
-        );
-
-        let inv_std_q = decode_signed(&outputs[n + 1]);
-        assert!(inv_std_q > 0, "inv_std should be positive, got {inv_std_q}");
+    fn wide_spread_inputs_stay_normalised() {
+        let xs = [-131_072_000i64, 0, 131_072_000];
+        let lane = compute_layer_norm_lane(&xs, &[SCALE as i64; 3], &[0; 3], SCALE).unwrap();
+        for (y, expected) in lane.outputs.iter().zip(float_reference(&xs, SCALE)) {
+            assert!(
+                (*y as f64 - expected).abs() <= expected.abs() / 200.0 + 8.0,
+                "got {y}, expected {expected}"
+            );
+        }
     }
 
     #[test]
-    fn verified_hint_y_sum_near_zero_with_zero_beta() {
-        let scale: u64 = 1 << 18;
-        let s = scale as i64;
-        let n = 4;
-        let xs = [s, -s, 0, 2 * s];
-        let gammas = vec![s; n];
-        let betas = vec![0i64; n];
+    fn constant_lane_returns_beta() {
+        let beta = 3 * (SCALE as i64) * (SCALE as i64);
+        let lane =
+            compute_layer_norm_lane(&[500; 4], &[SCALE as i64; 4], &[beta; 4], SCALE).unwrap();
+        assert_eq!(lane.mean, 500);
+        assert_eq!(lane.outputs, vec![3 * SCALE as i64; 4]);
+    }
 
-        let mut inputs: Vec<F> = xs.iter().map(|&x| field(x)).collect();
-        inputs.extend(gammas.iter().map(|&g| field(g)));
-        inputs.extend(betas.iter().map(|&b| field(b)));
-        inputs.push(F::from_u256(U256::from(scale)));
-
-        let mut outputs = vec![F::zero(); n + 2];
+    #[test]
+    fn hint_matches_pure_computation() {
+        let xs = [-1000i64, 250, 4000];
+        let gammas = [SCALE as i64, -(SCALE as i64), 2 * SCALE as i64];
+        let betas = [0i64, 77, -9000];
+        let mut inputs: Vec<F> = xs
+            .iter()
+            .chain(&gammas)
+            .chain(&betas)
+            .map(|&v| i64_to_field(v))
+            .collect();
+        inputs.push(F::from_u256(U256::from(SCALE)));
+        let mut outputs = vec![F::zero(); 5];
         layer_norm_verified_hint::<F>(&inputs, &mut outputs).unwrap();
+        let lane = compute_layer_norm_lane(&xs, &gammas, &betas, SCALE).unwrap();
+        let decoded: Vec<i64> = outputs.iter().map(|&v| field_to_i64(v)).collect();
+        assert_eq!(decoded[..3], lane.outputs[..]);
+        assert_eq!(decoded[3], lane.mean);
+        assert_eq!(decoded[4], lane.inv_std);
+    }
 
-        let sum: i64 = outputs[..n].iter().map(decode_signed).sum();
-        assert!(
-            sum.abs() < s / 10,
-            "sum of outputs should be near 0 with zero beta, got {sum}"
-        );
+    #[test]
+    fn wrong_arity_and_scale_are_refused() {
+        let mut outputs = vec![F::zero(); 3];
+        assert!(layer_norm_verified_hint::<F>(&[F::zero(); 3], &mut outputs).is_err());
+        let inputs = [
+            F::zero(),
+            F::zero(),
+            F::zero(),
+            F::from_u256(U256::from(3u64)),
+        ];
+        assert!(layer_norm_verified_hint::<F>(&inputs, &mut outputs).is_err());
     }
 }
