@@ -4,31 +4,6 @@
 // TopK selects the K largest values along a specified axis.  The actual
 // selection is performed outside the circuit by a hint function that returns
 // K values in descending order.
-//
-// Verification follows the `constrained_max` pattern generalised to K values:
-//
-// (a) **Membership via product trick** — for each output v[j], accumulate the
-//     running product P[j] = ∏_i (v[j] − input[i]) across all lane elements.
-//     Assert P[j] == 0.  This proves v[j] equals some input element.
-//
-// (b) **Top-K bound** — for each lane element input[i], compute
-//     Q_i = ∏_j (v[j] − input[i]).  When Q_i == 0 the element is one of the
-//     selected values; otherwise range-check the **raw** difference
-//     (v[K−1] − input[i]) to prove v[K−1] ≥ input[i].  The raw field
-//     encoding wraps to near-p for negative differences, failing the range
-//     check.  No offset shift is applied — this is the same technique
-//     `constrained_max` uses.
-//
-// (c) **Sorted order** — consecutive output values satisfy v[i] ≥ v[i+1],
-//     verified by shifting to unsigned and range-checking the difference.
-//
-// Uniqueness is implied: if the prover duplicates a value, some input
-// exceeding v[K−1] is classified as non-selected and the raw range check
-// on (v[K−1] − that_input) fails.
-//
-// No indices or multiplexers are needed.  The hint returns only K values.
-// Cost per lane: O(K·N) multiplications + O(N) range checks + O(K) asserts.
-//
 // # Outputs
 // TopK has two ONNX outputs: Values (output[0]) and Indices (output[1]).
 // The Indices output is intentionally omitted; if a downstream layer requires
@@ -95,20 +70,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for TopKLayer {
             msg: "data tensor is not contiguous".to_string(),
         })?;
 
-        let shift_n_bits = self.n_bits + 1;
-        let offset_val = 1u64
-            .checked_shl(self.n_bits as u32)
-            .ok_or_else(|| LayerError::Other {
-                layer: LayerKind::TopK,
-                msg: format!("n_bits {} too large for shift offset", self.n_bits),
-            })?;
-        let offset = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(offset_val)));
-        let scale_var = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(
-            self.scaling,
-        )));
-
-        let (values_array, _) =
-            self.compute(api, logup_ctx, data_flat, scale_var, offset, shift_n_bits)?;
+        let (values_array, _) = self.compute(api, logup_ctx, data_flat)?;
         Ok((vec![self.values_output_name.clone()], values_array))
     }
 
@@ -131,20 +93,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for TopKLayer {
             msg: "data tensor is not contiguous".to_string(),
         })?;
 
-        let shift_n_bits = self.n_bits + 1;
-        let offset_val = 1u64
-            .checked_shl(self.n_bits as u32)
-            .ok_or_else(|| LayerError::Other {
-                layer: LayerKind::TopK,
-                msg: format!("n_bits {} too large for shift offset", self.n_bits),
-            })?;
-        let offset = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(offset_val)));
-        let scale_var = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(
-            self.scaling,
-        )));
-
-        let (values_array, indices_array) =
-            self.compute(api, logup_ctx, data_flat, scale_var, offset, shift_n_bits)?;
+        let (values_array, indices_array) = self.compute(api, logup_ctx, data_flat)?;
         let mut out = vec![(self.values_output_name.clone(), values_array)];
         if let Some(ref name) = self.indices_output_name {
             out.push((name.clone(), indices_array));
@@ -424,9 +373,6 @@ impl TopKLayer {
         api: &mut Builder,
         logup_ctx: &mut LogupRangeCheckContext,
         data_flat: &[Variable],
-        scale_var: Variable,
-        offset: Variable,
-        shift_n_bits: usize,
     ) -> Result<(ArrayD<Variable>, ArrayD<Variable>), CircuitError> {
         let axis = self.axis;
         let k = self.k;
@@ -437,76 +383,40 @@ impl TopKLayer {
         let mut out_flat = vec![api.constant(0u32); out_total];
         let mut idx_flat = vec![api.constant(0u32); out_total];
 
+        let scale_var = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(
+            self.scaling,
+        )));
         let axis_dim_minus_one = api.constant(CircuitField::<C>::from_u256(ethnum::U256::from(
             (axis_dim.saturating_sub(1)) as u64,
         )));
         let idx_bits = (usize::BITS - axis_dim.saturating_sub(1).leading_zeros()) as usize;
         let idx_bits = idx_bits.max(1);
+        let key_bits = self.n_bits + 1 + idx_bits;
+        let idx_radix = api.constant(CircuitField::<C>::from_u256(
+            ethnum::U256::ONE << (idx_bits as u32),
+        ));
+        let one = api.constant(1u32);
+
+        let lane_key = |api: &mut Builder, value: Variable, index: Variable| {
+            let high = api.mul(value, idx_radix);
+            let low = api.sub(axis_dim_minus_one, index);
+            api.add(high, low)
+        };
 
         for o in 0..outer {
             for inr in 0..inner {
                 let lane: Vec<Variable> = (0..axis_dim)
                     .map(|a| data_flat[(o * axis_dim + a) * inner + inr])
                     .collect();
-
                 let mut hint_inputs = Vec::with_capacity(axis_dim + 1);
                 hint_inputs.extend_from_slice(&lane);
                 hint_inputs.push(scale_var);
-
                 let hint_out = api.new_hint(TOPK_HINT_KEY, &hint_inputs, 2 * k);
                 let values = &hint_out[..k];
                 let indices = &hint_out[k..];
 
-                let mut membership_prods: Vec<Variable> =
-                    (0..k).map(|_| api.constant(1u32)).collect();
-                let min_val = values[k - 1];
-
-                for &elem in &lane {
-                    let mut qi = api.constant(1u32);
-                    for j in 0..k {
-                        let factor = api.sub(values[j], elem);
-                        membership_prods[j] = api.mul(membership_prods[j], factor);
-                        qi = api.mul(qi, factor);
-                    }
-
-                    let is_sel = api.is_zero(qi);
-                    let one_c = api.constant(1u32);
-                    let not_sel = api.sub(one_c, is_sel);
-
-                    let delta = api.sub(min_val, elem);
-                    let check_val = api.mul(not_sel, delta);
-
-                    logup_ctx
-                        .range_check::<C, Builder>(api, check_val, shift_n_bits)
-                        .map_err(|e| LayerError::Other {
-                            layer: LayerKind::TopK,
-                            msg: format!("top-K bound range check failed: {e}"),
-                        })?;
-                }
-
-                for j in 0..k {
-                    api.assert_is_zero(membership_prods[j]);
-
-                    let out_idx = (o * k + j) * inner + inr;
-                    out_flat[out_idx] = values[j];
-                    idx_flat[out_idx] = indices[j];
-                }
-
-                for j in 0..k.saturating_sub(1) {
-                    let diff = api.sub(values[j], values[j + 1]);
-                    let shifted = api.add(diff, offset);
-                    logup_ctx
-                        .range_check::<C, Builder>(api, shifted, shift_n_bits)
-                        .map_err(|e| LayerError::Other {
-                            layer: LayerKind::TopK,
-                            msg: format!("sorted order range check failed: {e}"),
-                        })?;
-                }
-
-                // Constrain each indices[j] in [0, axis_dim) and that
-                // lane[indices[j]] == values[j].  Without these the
-                // hint could return arbitrary indices and break
-                // soundness.
+                let mut selected_at = vec![api.constant(0u32); axis_dim];
+                let mut keys = Vec::with_capacity(k);
                 for j in 0..k {
                     let idx_var = indices[j];
                     logup_ctx
@@ -523,8 +433,6 @@ impl TopKLayer {
                             msg: format!("top-K index upper-bound check failed: {e}"),
                         })?;
 
-                    // selected = sum_a (a == idx_var) * lane[a]
-                    // matched_sum = sum_a (a == idx_var)  (must equal 1)
                     let mut selected = api.constant(0u32);
                     let mut matched_sum = api.constant(0u32);
                     for (a, &elem) in lane.iter().enumerate() {
@@ -534,14 +442,45 @@ impl TopKLayer {
                         let contrib = api.mul(is_match, elem);
                         selected = api.add(selected, contrib);
                         matched_sum = api.add(matched_sum, is_match);
+                        selected_at[a] = api.add(selected_at[a], is_match);
                     }
-                    let one = api.constant(1u32);
                     api.assert_is_equal(matched_sum, one);
                     api.assert_is_equal(selected, values[j]);
+
+                    keys.push(lane_key(api, values[j], idx_var));
+                    let out_idx = (o * k + j) * inner + inr;
+                    out_flat[out_idx] = values[j];
+                    idx_flat[out_idx] = idx_var;
+                }
+
+                for j in 0..k.saturating_sub(1) {
+                    let gap = api.sub(keys[j], keys[j + 1]);
+                    let gap = api.sub(gap, one);
+                    logup_ctx
+                        .range_check::<C, Builder>(api, gap, key_bits)
+                        .map_err(|e| LayerError::Other {
+                            layer: LayerKind::TopK,
+                            msg: format!("sorted order range check failed: {e}"),
+                        })?;
+                }
+
+                let min_key = keys[k - 1];
+                for (a, &elem) in lane.iter().enumerate() {
+                    let a_var = api.constant(a as u32);
+                    let elem_key = lane_key(api, elem, a_var);
+                    let gap = api.sub(min_key, elem_key);
+                    let gap = api.sub(gap, one);
+                    let not_selected = api.sub(one, selected_at[a]);
+                    let check_val = api.mul(not_selected, gap);
+                    logup_ctx
+                        .range_check::<C, Builder>(api, check_val, key_bits)
+                        .map_err(|e| LayerError::Other {
+                            layer: LayerKind::TopK,
+                            msg: format!("top-K bound range check failed: {e}"),
+                        })?;
                 }
             }
         }
-
         let values_array =
             ArrayD::from_shape_vec(IxDyn(&self.output_shape), out_flat).map_err(|e| {
                 LayerError::InvalidShape {
