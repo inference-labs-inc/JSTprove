@@ -8,16 +8,13 @@
 // For each output position, sum the kernel window values and divide by kernel_size.
 //   hint inputs:  [x_0, ..., x_{n-1}]
 //   hint outputs: [y]
-//   y_q = round(sum(x_i) / n)
+//   y_q = floor((sum(x_i) + floor(n / 2)) / n)
 //
-// # Soundness limitation
-// No constraint is added beyond a range check (output is non-negative).
 
-use ethnum::U256;
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
-use super::field_to_i64;
+use super::{field_to_i64, i64_to_field, round_half_up_div};
 
 /// Hint key used to register and look up this function.
 pub const AVERAGEPOOL_HINT_KEY: &str = "jstprove.averagepool_hint";
@@ -28,7 +25,7 @@ pub const AVERAGEPOOL_HINT_KEY: &str = "jstprove.averagepool_hint";
 /// - `inputs[0..n-1]`: quantised values `x_i` as field elements (n ≥ 1).
 ///
 /// # Outputs
-/// - `outputs[0]`: `round(sum(x_i) / n)`, encoded as a non-negative field element.
+/// - `outputs[0]`: `floor((sum(x_i) + floor(n / 2)) / n)`, encoded as a signed field element.
 ///
 /// # Errors
 /// Returns [`Error::UserError`] for wrong counts (need ≥ 1 input).
@@ -50,15 +47,11 @@ pub fn averagepool_hint<F: FieldArith>(inputs: &[F], outputs: &mut [F]) -> Resul
         )));
     }
 
-    let n = inputs.len();
-    let sum: f64 = inputs.iter().map(|&x| field_to_i64(x) as f64).sum();
-    let mean = sum / n as f64;
-    // Inputs are circuit-enforced non-negative, so mean >= 0.
-    // No clamp: a negative result would produce a large field element that
-    // fails the output range check in the circuit.
-    let y_q = mean.round() as i64;
-
-    outputs[0] = F::from_u256(U256::from(y_q as u64));
+    let n = inputs.len() as i128;
+    let sum: i128 = inputs.iter().map(|&x| i128::from(field_to_i64(x))).sum();
+    let y_q = i64::try_from(round_half_up_div(sum, n))
+        .map_err(|_| Error::UserError("averagepool_hint: mean exceeds i64".to_string()))?;
+    outputs[0] = i64_to_field(y_q);
     Ok(())
 }
 
@@ -69,20 +62,13 @@ mod tests {
 
     type F = BN254Fr;
 
-    fn field(n: i64) -> F {
-        if n >= 0 {
-            F::from_u256(U256::from(n as u64))
-        } else {
-            let mag = U256::from(n.unsigned_abs());
-            F::from_u256(F::MODULUS - mag)
-        }
-    }
+    use crate::circuit_functions::hints::i64_to_field as field;
 
     fn run_hint(values: &[i64]) -> i64 {
         let inputs: Vec<F> = values.iter().map(|&v| field(v)).collect();
         let mut outputs = [F::zero()];
         averagepool_hint::<F>(&inputs, &mut outputs).unwrap();
-        outputs[0].to_u256().as_u64() as i64
+        field_to_i64(outputs[0])
     }
 
     #[test]
@@ -104,5 +90,15 @@ mod tests {
     #[test]
     fn averagepool_all_zeros() {
         assert_eq!(run_hint(&[0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn averagepool_negative_mean() {
+        assert_eq!(run_hint(&[-300, -500]), -400);
+    }
+
+    #[test]
+    fn averagepool_negative_tie_rounds_up() {
+        assert_eq!(run_hint(&[-1, -2]), -1);
     }
 }

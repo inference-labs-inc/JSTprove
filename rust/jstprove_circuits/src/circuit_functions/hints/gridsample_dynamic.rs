@@ -2,7 +2,7 @@ use ethnum::U256;
 use expander_compiler::field::FieldArith;
 use expander_compiler::utils::error::Error;
 
-use super::field_to_i64;
+use super::{field_to_i64, i64_to_field};
 
 pub const GRIDSAMPLE_DYNAMIC_HINT_KEY: &str = "jstprove.gridsample_dynamic_hint";
 
@@ -10,15 +10,6 @@ const NUM_CORNERS: usize = 4;
 pub const GRIDSAMPLE_DYNAMIC_OUTPUTS: usize = 1 + NUM_CORNERS + NUM_CORNERS;
 
 const MAX_EXACT_F64_SCALE: u64 = 1u64 << 53;
-
-fn i64_to_field<F: FieldArith>(v: i64) -> F {
-    if v >= 0 {
-        F::from_u256(U256::from(v.unsigned_abs()))
-    } else {
-        let mag = U256::from(v.unsigned_abs());
-        F::from_u256(F::MODULUS - mag)
-    }
-}
 
 #[allow(clippy::cast_precision_loss)]
 fn reflect_coord(x: f64, size: usize, align_corners: bool) -> f64 {

@@ -390,7 +390,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GridSampleLayer {
                     let remainder = api.sub(sum_plus_half, y_times_scale);
                     logup_ctx.range_check::<C, Builder>(api, remainder, scale_exp)?;
 
-                    logup_ctx.range_check::<C, Builder>(api, y, *n_bits)?;
+                    logup_ctx.range_check_signed::<C, Builder>(api, y, *n_bits)?;
                     out_vars.push(y);
                 }
 
@@ -484,7 +484,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GridSampleLayer {
                                 let remainder = api.sub(sum_plus_half, y_times_scale);
                                 logup_ctx.range_check::<C, Builder>(api, remainder, scale_exp)?;
 
-                                logup_ctx.range_check::<C, Builder>(api, y, *n_bits)?;
+                                logup_ctx.range_check_signed::<C, Builder>(api, y, *n_bits)?;
                                 out_vars.push(y);
                             }
                         }

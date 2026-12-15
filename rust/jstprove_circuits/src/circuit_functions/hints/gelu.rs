@@ -117,14 +117,7 @@ mod tests {
 
     type F = BN254Fr;
 
-    fn field(n: i64) -> F {
-        if n >= 0 {
-            F::from_u256(U256::from(n as u64))
-        } else {
-            let mag = U256::from(n.unsigned_abs());
-            F::from_u256(F::MODULUS - mag)
-        }
-    }
+    use crate::circuit_functions::hints::i64_to_field as field;
 
     fn to_i64(f: F) -> i64 {
         let p_half = F::MODULUS / 2;

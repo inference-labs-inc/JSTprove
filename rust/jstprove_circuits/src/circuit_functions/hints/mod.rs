@@ -90,6 +90,21 @@ use circuit_std_rs::logup::{query_count_by_key_hint, query_count_hint, rangeproo
 use expander_compiler::field::Field as CompilerField;
 use expander_compiler::hints::registry::HintRegistry;
 
+#[must_use]
+pub fn i64_to_field<F: FieldArith>(v: i64) -> F {
+    let magnitude = U256::from(v.unsigned_abs());
+    if v >= 0 {
+        F::from_u256(magnitude)
+    } else {
+        F::from_u256(F::MODULUS - magnitude)
+    }
+}
+
+#[must_use]
+pub fn round_half_up_div(sum: i128, n: i128) -> i128 {
+    (sum + n / 2).div_euclid(n)
+}
+
 #[allow(
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
