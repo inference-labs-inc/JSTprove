@@ -50,7 +50,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for SigmoidLayer {
             api,
             lookup_bits,
             self.scaling,
-            self.scale_exponent as usize + 1,
+            U256::from(self.scaling),
             compute_exp_quantized,
         );
 

@@ -46,7 +46,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for TanhLayer {
             api,
             lookup_bits,
             scale,
-            self.scale_exponent as usize + 1,
+            U256::from(scale),
             compute_exp_quantized,
         );
 

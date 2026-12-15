@@ -15,6 +15,26 @@ pub fn function_lookup_bits(scale_exponent: u32) -> usize {
 }
 
 #[must_use]
+pub fn decomposed_exp_value(
+    x: i64,
+    total_bits: usize,
+    scale: u64,
+    compute_exp: impl Fn(i64, u64) -> i64,
+) -> Option<u128> {
+    let chunk_bits = total_bits / 2;
+    let half = 1i64 << (total_bits - 1);
+    if x < -half || x >= half {
+        return None;
+    }
+    let shifted = x + half;
+    let x_high = (shifted >> chunk_bits) - (1i64 << (total_bits - chunk_bits - 1));
+    let x_low = shifted & ((1i64 << chunk_bits) - 1);
+    let high = compute_exp(x_high << chunk_bits, scale).unsigned_abs();
+    let low = compute_exp(x_low, scale).unsigned_abs();
+    Some(u128::from(high) * u128::from(low) / u128::from(scale))
+}
+
+#[must_use]
 #[allow(clippy::cast_sign_loss)]
 pub fn i64_to_field<C: Config>(x: i64) -> CircuitField<C> {
     if x >= 0 {
@@ -111,7 +131,7 @@ impl DecomposedExpLookup {
         api: &mut B,
         total_bits: usize,
         scale: u64,
-        multiplier_bits: usize,
+        multiplier_max: U256,
         compute_exp: impl Fn(i64, u64) -> i64 + Copy,
     ) -> Self {
         let chunk_bits = total_bits / 2;
@@ -142,14 +162,16 @@ impl DecomposedExpLookup {
             "DecomposedExpLookup: scale {scale} must be a power of two"
         );
         let scale_bits = scale.trailing_zeros() as usize;
-        let field_bits = (U256::BITS - 1 - CircuitField::<C>::MODULUS.leading_zeros()) as usize;
-        let cap_bits = field_bits - multiplier_bits.max(scale_bits + 1) - 3;
+        let product_limit = CircuitField::<C>::MODULUS >> 2;
+        let multiplier = multiplier_max.max(U256::from(scale));
         let low_max = u128::from(compute_exp(chunk - 1, scale).unsigned_abs());
         let high_half = 1i64 << (high_bits - 1);
         let output_at = |x_high: i64| -> Option<u128> {
             let high = compute_exp(x_high.saturating_mul(chunk), scale);
             let output = (u128::from(high.unsigned_abs()) * low_max) >> scale_bits;
-            let fits = cap_bits >= u128::BITS as usize || output >> cap_bits == 0;
+            let fits = (U256::from(output) + U256::from(scale))
+                .checked_mul(multiplier)
+                .is_some_and(|product| product <= product_limit);
             (high < i64::MAX && fits).then_some(output)
         };
         let (high_limit, y_max) = (-high_half..high_half)
@@ -221,10 +243,19 @@ impl DecomposedExpLookup {
         let y_recon = api.mul(y, self.scale_var);
         let y_recon = api.add(y_recon, remainder);
         api.assert_is_equal(y_recon, product);
-        logup_ctx.range_check::<C, B>(api, remainder, self.scale_bits)?;
+        if self.scale_bits == 0 {
+            api.assert_is_zero(remainder);
+        } else {
+            logup_ctx.range_check::<C, B>(api, remainder, self.scale_bits)?;
+        }
         logup_ctx.range_check::<C, B>(api, y, self.output_bits)?;
 
         Ok(y)
+    }
+
+    #[must_use]
+    pub fn output_bits(&self) -> usize {
+        self.output_bits
     }
 
     pub fn finalize<C: Config, B: RootAPI<C>>(&mut self, api: &mut B) {

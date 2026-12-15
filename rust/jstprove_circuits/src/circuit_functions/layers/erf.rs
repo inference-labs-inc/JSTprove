@@ -117,7 +117,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for ErfLayer {
             api,
             lookup_bits,
             scale,
-            self.scale_exponent as usize + 2,
+            U256::from(4 * scale),
             compute_exp_quantized,
         );
 

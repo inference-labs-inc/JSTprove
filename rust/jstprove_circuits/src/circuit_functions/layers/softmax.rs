@@ -96,7 +96,7 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for SoftmaxLayer {
             api,
             lookup_bits,
             self.scaling,
-            self.scaling.trailing_zeros() as usize + 1 + (usize::BITS - n.leading_zeros()) as usize,
+            U256::from(n as u64) * U256::from(self.scaling),
             compute_exp_quantized,
         );
 

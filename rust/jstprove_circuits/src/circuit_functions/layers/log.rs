@@ -7,7 +7,10 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 
 use crate::circuit_functions::{
     CircuitError,
-    gadgets::{DecomposedExpLookup, function_lookup_bits, range_check::LogupRangeCheckContext},
+    gadgets::{
+        DecomposedExpLookup, function_lookup_bits,
+        range_check::{LogupRangeCheckContext, pow2_u256},
+    },
     hints::{exp::compute_exp_quantized, log::LOG_HINT_KEY},
     layers::{LayerError, LayerKind, layer_ops::LayerOp},
     utils::{constants::INPUT, onnx_model::get_input_name},
@@ -20,6 +23,41 @@ pub struct LogLayer {
     n_bits: usize,
     scaling: u64,
     scale_exponent: u32,
+}
+
+impl LogLayer {
+    fn constrain_element<C: Config, Builder: RootAPI<C>>(
+        &self,
+        api: &mut Builder,
+        logup_ctx: &mut LogupRangeCheckContext,
+        decomposed: &mut DecomposedExpLookup,
+        x: Variable,
+        y: Variable,
+    ) -> Result<(), CircuitError> {
+        let gap_bits = self.n_bits.max(decomposed.output_bits());
+        if pow2_u256(gap_bits + 1)? > CircuitField::<C>::MODULUS {
+            return Err(LayerError::Other {
+                layer: LayerKind::Log,
+                msg: format!("bracket width of {gap_bits} bits does not fit the field"),
+            }
+            .into());
+        }
+        let one_var = api.constant(CircuitField::<C>::from_u256(U256::ONE));
+
+        logup_ctx.range_check::<C, Builder>(api, x, self.n_bits)?;
+        let x_minus_one = api.sub(x, one_var);
+        logup_ctx.range_check::<C, Builder>(api, x_minus_one, self.n_bits)?;
+
+        let exp_y = decomposed.verify_exp::<C, Builder>(api, logup_ctx, y)?;
+        let y_prev = api.sub(y, one_var);
+        let exp_y_prev = decomposed.verify_exp::<C, Builder>(api, logup_ctx, y_prev)?;
+
+        let above = api.sub(exp_y, x);
+        logup_ctx.range_check::<C, Builder>(api, above, gap_bits)?;
+        let below = api.sub(x_minus_one, exp_y_prev);
+        logup_ctx.range_check::<C, Builder>(api, below, gap_bits)?;
+        Ok(())
+    }
 }
 
 impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LogLayer {
@@ -39,36 +77,21 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LogLayer {
         let shape = x_input.shape().to_vec();
         let scale_var = api.constant(CircuitField::<C>::from_u256(U256::from(self.scaling)));
 
-        let cross_tolerance = 2u64 * self.scaling;
-
         let lookup_bits = function_lookup_bits(self.scale_exponent);
         let mut decomposed = DecomposedExpLookup::build::<C, Builder>(
             api,
             lookup_bits,
             self.scaling,
-            self.scale_exponent as usize + 1,
+            U256::from(self.scaling),
             compute_exp_quantized,
         );
 
-        let one_var = api.constant(CircuitField::<C>::from_u256(U256::from(1u64)));
         let mut out_storage: Vec<Variable> = Vec::with_capacity(x_input.len());
 
         for &x in x_input {
             let hint_out = api.new_hint(LOG_HINT_KEY, &[x, scale_var], 1);
             let y = hint_out[0];
-
-            logup_ctx.range_check::<C, Builder>(api, x, self.n_bits)?;
-
-            let x_minus_one = api.sub(x, one_var);
-            logup_ctx.range_check::<C, Builder>(api, x_minus_one, self.n_bits)?;
-
-            let exp_y = decomposed.verify_exp::<C, Builder>(api, logup_ctx, y)?;
-
-            let lhs = api.mul(exp_y, scale_var);
-            let rhs = api.mul(x, scale_var);
-            let diff = api.sub(lhs, rhs);
-            logup_ctx.range_check_window::<C, Builder>(api, diff, cross_tolerance)?;
-
+            self.constrain_element(api, logup_ctx, &mut decomposed, x, y)?;
             out_storage.push(y);
         }
 
@@ -152,48 +175,67 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for LogLayer {
 
 #[cfg(test)]
 mod tests {
-    use crate::circuit_functions::hints::log::log_hint;
-    use ethnum::U256;
-    use expander_compiler::field::{BN254Fr, FieldArith};
+    use super::*;
+    use crate::circuit_functions::gadgets::test_support::{Cfg, Dbg, run_gadget, signed};
+    use crate::circuit_functions::hints::log::compute_log_quantized;
 
-    type F = BN254Fr;
+    const SCALE_EXPONENT: u32 = 18;
+    const SCALE: u64 = 1 << SCALE_EXPONENT;
 
-    fn field(n: i64) -> F {
-        if n >= 0 {
-            F::from_u256(U256::from(n as u64))
-        } else {
-            let mag = U256::from(n.unsigned_abs());
-            F::from_u256(F::MODULUS - mag)
-        }
+    fn run_log(x_q: i64, y_offset: i64) {
+        run_gadget(|api, ctx| {
+            let layer = LogLayer {
+                inputs: vec!["x".to_string()],
+                outputs: vec!["y".to_string()],
+                n_bits: 31,
+                scaling: SCALE,
+                scale_exponent: SCALE_EXPONENT,
+            };
+            let x = signed(api, x_q);
+            let y = signed(api, compute_log_quantized(x_q, SCALE) + y_offset);
+            let lookup_bits = function_lookup_bits(SCALE_EXPONENT);
+            let mut decomposed = DecomposedExpLookup::build::<Cfg, Dbg>(
+                api,
+                lookup_bits,
+                SCALE,
+                U256::from(SCALE),
+                compute_exp_quantized,
+            );
+            layer
+                .constrain_element(api, ctx, &mut decomposed, x, y)
+                .unwrap();
+            decomposed.finalize::<Cfg, Dbg>(api);
+        });
     }
 
-    fn field_to_i64_test(f: F) -> i64 {
-        let p_half = F::MODULUS / 2;
-        let xu = f.to_u256();
-        if xu > p_half {
-            -((F::MODULUS - xu).as_u64() as i64)
-        } else {
-            xu.as_u64() as i64
+    #[test]
+    fn exact_log_accepted() {
+        for x_q in [1, 3, 26, 2500, 131_072, 262_144, 1_000_000, 60_000_000] {
+            run_log(x_q, 0);
         }
     }
 
     #[test]
-    fn log_layer_hint_one_to_zero() {
-        let scale: u64 = 1 << 18;
-        let inputs = [field(scale as i64), F::from_u256(U256::from(scale))];
-        let mut outputs = [F::zero()];
-        log_hint::<F>(&inputs, &mut outputs).unwrap();
-        assert_eq!(field_to_i64_test(outputs[0]), 0);
+    #[should_panic]
+    fn log_one_unit_high_rejected_above_one() {
+        run_log(1_000_000, 1);
     }
 
     #[test]
-    fn log_layer_hint_negative_output_for_small_real_value() {
-        let scale: u64 = 1 << 10;
-        let x_q = scale as i64 / 2;
-        let inputs = [field(x_q), F::from_u256(U256::from(scale))];
-        let mut outputs = [F::zero()];
-        log_hint::<F>(&inputs, &mut outputs).unwrap();
-        let result = field_to_i64_test(outputs[0]);
-        assert!(result < 0, "log(0.5) should be negative, got {result}");
+    #[should_panic]
+    fn log_one_unit_low_rejected_above_one() {
+        run_log(1_000_000, -1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn far_negative_log_rejected_for_small_input() {
+        run_log(2, -2_000_000);
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_input_rejected() {
+        run_log(0, 0);
     }
 }

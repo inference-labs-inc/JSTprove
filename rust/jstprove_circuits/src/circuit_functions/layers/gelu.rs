@@ -8,8 +8,10 @@ use expander_compiler::frontend::{CircuitField, Config, FieldArith, RootAPI, Var
 use crate::circuit_functions::{
     CircuitError,
     gadgets::{
-        DecomposedExpLookup, euclidean_division::div_signed_by_constant, function_lookup_bits,
-        range_check::LogupRangeCheckContext,
+        DecomposedExpLookup,
+        euclidean_division::div_signed_by_constant,
+        function_lookup_bits,
+        range_check::{LogupRangeCheckContext, pow2_u256},
     },
     hints::{exp::compute_exp_quantized, gelu::GELU_HINT_KEY},
     layers::{LayerError, LayerKind, layer_ops::LayerOp},
@@ -68,9 +70,17 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
             api,
             lookup_bits,
             scale,
-            self.n_bits,
+            pow2_u256(self.n_bits - 1)?,
             compute_exp_quantized,
         );
+
+        let signed_bits = |magnitude: u128| (u128::BITS - magnitude.leading_zeros()) as usize + 1;
+        let scale_wide = u128::from(scale);
+        let x_max = 1u128 << (lookup_bits - 1);
+        let x_sq_max = x_max * x_max / scale_wide + 1;
+        let coef_x2_max = u128::from(coef_q) * x_sq_max / scale_wide + 1;
+        let coef_x3_max = coef_x2_max * x_max / scale_wide + 1;
+        let z_max = u128::from(outer_coef_q) * (x_max + coef_x3_max) / scale_wide + 1;
 
         let mut out_storage: Vec<Variable> = Vec::with_capacity(x_input.len());
 
@@ -79,21 +89,43 @@ impl<C: Config, Builder: RootAPI<C>> LayerOp<C, Builder> for GeluLayer {
             let y = hint_out[0];
 
             logup_ctx.range_check_signed::<C, Builder>(api, y, self.n_bits)?;
+            logup_ctx.range_check_signed::<C, Builder>(api, x, lookup_bits)?;
 
             let x_sq = api.mul(x, x);
-            let x_sq_div_alpha =
-                div_signed_by_constant::<C, Builder>(api, logup_ctx, x_sq, scale, self.n_bits)?;
+            let x_sq_div_alpha = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                x_sq,
+                scale,
+                signed_bits(x_sq_max),
+            )?;
 
             let coef_x2 = api.mul(coef_var, x_sq_div_alpha);
-            let coef_x2_div =
-                div_signed_by_constant::<C, Builder>(api, logup_ctx, coef_x2, scale, self.n_bits)?;
+            let coef_x2_div = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                coef_x2,
+                scale,
+                signed_bits(coef_x2_max),
+            )?;
             let coef_x3 = api.mul(coef_x2_div, x);
-            let coef_x3_div =
-                div_signed_by_constant::<C, Builder>(api, logup_ctx, coef_x3, scale, self.n_bits)?;
+            let coef_x3_div = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                coef_x3,
+                scale,
+                signed_bits(coef_x3_max),
+            )?;
 
             let inner = api.add(x, coef_x3_div);
             let z_a2 = api.mul(outer_coef_var, inner);
-            let z = div_signed_by_constant::<C, Builder>(api, logup_ctx, z_a2, scale, self.n_bits)?;
+            let z = div_signed_by_constant::<C, Builder>(
+                api,
+                logup_ctx,
+                z_a2,
+                scale,
+                signed_bits(z_max),
+            )?;
 
             let neg_z = api.sub(zero_var, z);
             let exp_neg_z = decomposed.verify_exp::<C, Builder>(api, logup_ctx, neg_z)?;
