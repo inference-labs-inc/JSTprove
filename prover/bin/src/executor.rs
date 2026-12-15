@@ -153,14 +153,15 @@ pub fn verify<Cfg: GKREngine>(
     >(circuit.log_input_size(), &mpi_config);
     let verifier = Verifier::<Cfg>::new(mpi_config);
     let public_input = circuit.public_input.clone();
-    verifier.verify(
-        circuit,
-        &public_input,
-        claimed_v,
-        &pcs_params,
-        &pcs_verification_key,
-        proof,
-    )
+    claimed_v.is_zero()
+        && verifier.verify(
+            circuit,
+            &public_input,
+            claimed_v,
+            &pcs_params,
+            &pcs_verification_key,
+            proof,
+        )
 }
 
 pub fn verify_with_progress<Cfg: GKREngine>(
@@ -176,15 +177,16 @@ pub fn verify_with_progress<Cfg: GKREngine>(
     >(circuit.log_input_size(), &mpi_config);
     let verifier = Verifier::<Cfg>::new(mpi_config);
     let public_input = circuit.public_input.clone();
-    verifier.verify_with_progress(
-        circuit,
-        &public_input,
-        claimed_v,
-        &pcs_params,
-        &pcs_verification_key,
-        proof,
-        on_layer_verified,
-    )
+    claimed_v.is_zero()
+        && verifier.verify_with_progress(
+            circuit,
+            &public_input,
+            claimed_v,
+            &pcs_params,
+            &pcs_verification_key,
+            proof,
+            on_layer_verified,
+        )
 }
 
 pub fn verify_ref<Cfg: GKREngine>(
@@ -199,14 +201,15 @@ pub fn verify_ref<Cfg: GKREngine>(
         Cfg::PCSConfig,
     >(circuit.log_input_size(), &mpi_config);
     let verifier = Verifier::<Cfg>::new(mpi_config);
-    verifier.verify_ref(
-        circuit,
-        public_input,
-        claimed_v,
-        &pcs_params,
-        &pcs_verification_key,
-        proof,
-    )
+    claimed_v.is_zero()
+        && verifier.verify_ref(
+            circuit,
+            public_input,
+            claimed_v,
+            &pcs_params,
+            &pcs_verification_key,
+            proof,
+        )
 }
 
 pub fn verify_ref_with_progress<Cfg: GKREngine>(
@@ -222,15 +225,16 @@ pub fn verify_ref_with_progress<Cfg: GKREngine>(
         Cfg::PCSConfig,
     >(circuit.log_input_size(), &mpi_config);
     let verifier = Verifier::<Cfg>::new(mpi_config);
-    verifier.verify_ref_with_progress(
-        circuit,
-        public_input,
-        claimed_v,
-        &pcs_params,
-        &pcs_verification_key,
-        proof,
-        on_layer_verified,
-    )
+    claimed_v.is_zero()
+        && verifier.verify_ref_with_progress(
+            circuit,
+            public_input,
+            claimed_v,
+            &pcs_params,
+            &pcs_verification_key,
+            proof,
+            on_layer_verified,
+        )
 }
 
 // The 'Prove' command can be run with mpi more than one process
@@ -400,15 +404,20 @@ pub async fn run_command<Cfg: GKREngine + 'static>(
                             true,
                         );
                         let public_input = circuit.public_input.clone();
-                        let (proof, claimed_v) = load_proof_and_claimed_v(proof_bytes).unwrap();
-                        if verifier.verify(
-                            &mut circuit,
-                            &public_input,
-                            &claimed_v,
-                            &pcs_params_clone_for_verifier.lock().unwrap(),
-                            &pcs_verification_key,
-                            &proof,
-                        ) {
+                        let (proof, claimed_v) = load_proof_and_claimed_v::<
+                            <Cfg::FieldConfig as FieldEngine>::ChallengeField,
+                        >(proof_bytes)
+                        .unwrap();
+                        if claimed_v.is_zero()
+                            && verifier.verify(
+                                &mut circuit,
+                                &public_input,
+                                &claimed_v,
+                                &pcs_params_clone_for_verifier.lock().unwrap(),
+                                &pcs_verification_key,
+                                &proof,
+                            )
+                        {
                             "success".to_string()
                         } else {
                             "failure".to_string()

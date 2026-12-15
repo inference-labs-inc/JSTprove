@@ -160,7 +160,13 @@ impl Circuit<Variable> {
             api.assert_is_equal(out, combined);
         }
 
-        api.set_outputs(combined_output.iter().copied().collect());
+        let residuals = self
+            .outputs
+            .iter()
+            .zip(combined_output.iter())
+            .map(|(&out, &combined)| api.sub(combined, out))
+            .collect();
+        api.set_outputs(residuals);
 
         // Constant placeholders required by the circuit framework to anchor
         // the constraint system when no other fixed-value wires are present.

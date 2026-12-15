@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
+use circuit_std_rs::logup::LogUpRangeProofTable;
+
 use super::onnx_model::{Architecture, CircuitParams};
 use crate::circuit_functions::gadgets::DEFAULT_LOGUP_CHUNK_BITS;
 
@@ -47,13 +49,13 @@ impl EstimationConfig {
     }
 
     fn rescale_queries_per_element(&self) -> u64 {
-        let remainder = self.scale_exponent.div_ceil(self.chunk_bits);
-        let quotient = self.n_bits.div_ceil(self.chunk_bits);
+        let remainder = LogUpRangeProofTable::query_count(self.scale_exponent, self.chunk_bits);
+        let quotient = LogUpRangeProofTable::query_count(self.n_bits, self.chunk_bits);
         (remainder + quotient) as u64
     }
 
     fn relu_queries_per_element(&self) -> u64 {
-        self.n_bits.div_ceil(self.chunk_bits) as u64
+        LogUpRangeProofTable::query_count(self.n_bits, self.chunk_bits) as u64
     }
 }
 
@@ -565,13 +567,13 @@ mod tests {
     #[test]
     fn rescale_queries_bn254_default() {
         let config = EstimationConfig::bn254_defaults();
-        assert_eq!(config.rescale_queries_per_element(), 8);
+        assert_eq!(config.rescale_queries_per_element(), 10);
     }
 
     #[test]
     fn rescale_queries_goldilocks_default() {
         let config = EstimationConfig::goldilocks_defaults();
-        let expected = 18usize.div_ceil(12) + 31usize.div_ceil(12);
+        let expected = 3 + 4;
         assert_eq!(config.rescale_queries_per_element(), expected as u64);
     }
 
